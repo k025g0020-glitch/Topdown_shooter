@@ -361,3 +361,7 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# 3D model files (.obj) must be committed.
+# Compiler intermediate files are output to Generated/, so ignore that folder instead.
+!*.obj
+Generated/
