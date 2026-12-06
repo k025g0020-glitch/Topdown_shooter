@@ -180,6 +180,19 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="MapChipField.cpp" />
     <ClCompile Include="MiniMap.cpp" />
+    <ClCompile Include="SkillUpgrade.cpp" />
+    <ClCompile Include="UpgradeMenu.cpp" />
+    <ClCompile Include="LevelHud.cpp" />
+    <ClCompile Include="NumberSprite.cpp" />
+    <ClCompile Include="ClearScreen.cpp" />
+    <ClCompile Include="EnemyCorpse.cpp" />
+    <ClCompile Include="PlayerDeathEffect.cpp" />
+    <ClCompile Include="AttackEffects.cpp" />
+    <ClCompile Include="CaveTiles.cpp" />
+    <ClCompile Include="SoundManager.cpp" />
+    <ClCompile Include="VolumeMenu.cpp" />
+    <ClCompile Include="MouseCursor.cpp" />
+    <ClCompile Include="PauseMenu.cpp" />
     <ClCompile Include="Player.cpp" />
     <ClCompile Include="PlayerBullet.cpp" />
     <ClCompile Include="Skydome.cpp" />
@@ -300,11 +313,31 @@
     <ClInclude Include="HpGauge.h" />
     <ClInclude Include="MapChipField.h" />
     <ClInclude Include="MiniMap.h" />
+    <ClInclude Include="SkillUpgrade.h" />
+    <ClInclude Include="UpgradeMenu.h" />
+    <ClInclude Include="LevelHud.h" />
+    <ClInclude Include="NumberSprite.h" />
+    <ClInclude Include="ClearScreen.h" />
+    <ClInclude Include="EnemyCorpse.h" />
+    <ClInclude Include="PlayerDeathEffect.h" />
+    <ClInclude Include="AttackEffects.h" />
+    <ClInclude Include="CaveTiles.h" />
+    <ClInclude Include="SoundManager.h" />
+    <ClInclude Include="VolumeMenu.h" />
+    <ClInclude Include="MouseCursor.h" />
+    <ClInclude Include="PauseMenu.h" />
     <ClInclude Include="Player.h" />
     <ClInclude Include="PlayerBullet.h" />
     <ClInclude Include="Skydome.h" />
     <ClInclude Include="TitleScene.h" />
     <ClInclude Include="WorldTransformConfig.h" />
+    <ClInclude Include="resource.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="Icon.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="icon\icon.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

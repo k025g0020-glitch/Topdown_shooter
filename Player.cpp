@@ -10,8 +10,10 @@
 #include "FireField.h"
 #include "FireParticles.h"
 #include "Fireball.h"
+#include "SoundManager.h"
 #include "MapChipField.h"
 #include "Player.h"
+#include "AttackEffects.h"
 #include "calc.h"
 
 using namespace KamataEngine;
@@ -31,18 +33,39 @@ void Player::Initialize(Model* model, Camera* camera, MapChipField* mapChipField
 	worldTransform_.rotation_.y = 0.0f;
 	targetRotationY_ = worldTransform_.rotation_.y;
 
-	hp_ = kMaxHp;
+	// スキル強化はそのプレイ中だけ有効（始めるたびに未強化に戻る）
+	upgradeLevels_ = {};
+
+	hp_ = GetMaxHp();
 	invincibleTimer_ = 0;
 	isDead_ = false;
 
-	mp_ = kMaxMp;
+	mp_ = GetMaxMp();
 	skillCooldownTimers_ = {};
+
+	// 杖と腕
+	staffWorldTransform_.Initialize();
+	staffColor_.Initialize();
+	staffGlow_ = 0.0f;
+	rightArmWorldTransform_.Initialize();
+	leftArmWorldTransform_.Initialize();
+	staffMotion_ = StaffMotion::kNone;
+	staffMotionTimer_ = 0;
+	rightArmAngle_ = kArmRestAngle;
+	staffTilt_ = kStaffRestTilt;
+	leftArmAngle_ = kLeftArmRestAngle;
+	pendingSkill_ = PendingSkill::kNone;
 }
 
-void Player::InitializeSkills(Model* fireModel) {
-	modelFire_ = fireModel;
+void Player::InitializeSkills(const SkillModels& models) {
+	skillModels_ = models;
+	// スキルの炎はすべて炎の舌のモデルで描く
 	fireParticles_ = new FireParticles();
-	fireParticles_->Initialize(fireModel, camera_, mapChipField_);
+	fireParticles_->Initialize(models.flame, camera_, mapChipField_);
+	fireParticles_->SetFlameShape(true);
+	flameJetTransform_.Initialize();
+	flameJetColor_.Initialize();
+	flameJetBlend_ = 0.0f;
 }
 
 void Player::Update() {
@@ -102,12 +125,28 @@ void Player::Update() {
 		isChanneling_ = false;
 	}
 
+	// 火炎放射の音（押している間ループ）
+	UpdateFlameSound();
+
 	// 通常攻撃（前転中・火炎放射中は撃てない）
 	if (!isRolling_ && !isChanneling_) {
 		Attack();
 	} else if (fireTimer_ > 0) {
 		--fireTimer_;
 	}
+
+	// 振りかぶったスキルを、振り下ろしたときに発動
+	UpdatePendingSkill();
+
+	// 杖・左腕の動き
+	UpdateArms();
+
+	// 杖の光：だんだん弱まる（1 より大きい色で光って見える）
+	staffGlow_ *= kStaffGlowDecay;
+	staffColor_.SetColor({1.0f + 1.6f * staffGlow_, 1.0f + 0.9f * staffGlow_, 1.0f + 0.4f * staffGlow_, 1.0f});
+
+	// 火炎放射の炎のモデル（杖の位置が決まった後に置く）
+	UpdateFlameJet();
 
 	// 火炎球の更新と削除
 	for (Fireball* fireball : fireballs_) {
@@ -143,6 +182,22 @@ void Player::Update() {
 		bullet->Update();
 	}
 
+	// 弾の後ろに、小さく細かい火の粉の尾を引く
+	// 通常攻撃なので、スキルの炎のモデルではなく、攻撃演出のふつうの火の粉を使う
+	if (attackEffects_) {
+		static std::mt19937 engine{std::random_device{}()};
+		std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+		for (PlayerBullet* bullet : bullets_) {
+			if (bullet->IsDead()) {
+				continue;
+			}
+			for (int32_t i = 0; i < 2; ++i) {
+				Vector3 position = calc::Add(bullet->GetWorldPosition(), {dist(engine) * 0.08f, dist(engine) * 0.08f, dist(engine) * 0.08f});
+				attackEffects_->Emit(position, {dist(engine) * 0.005f, 0.01f, dist(engine) * 0.005f}, 10, 0.13f + 0.03f * dist(engine), 0.01f);
+			}
+		}
+	}
+
 	// 寿命が尽きた・壁や敵に当たった弾を削除
 	bullets_.remove_if([](PlayerBullet* bullet) {
 		if (bullet->IsDead()) {
@@ -162,14 +217,44 @@ void Player::Attack() {
 	if (!Input::GetInstance()->IsPressMouse(0) || fireTimer_ > 0 || !modelBullet_) {
 		return;
 	}
-	fireTimer_ = kFireInterval;
+	// 火炎球・炎の円で杖を振っている間は撃たない
+	if (staffMotion_ == StaffMotion::kBigSwing || staffMotion_ == StaffMotion::kRaise) {
+		return;
+	}
+	fireTimer_ = GetFireInterval();
 
-	// マウスカーソルの方向に飛ばす
-	Vector3 velocity = calc::Multiply(kBulletSpeed, aimDirection_);
+	// 杖を前へ振る
+	StartStaffMotion(StaffMotion::kSwing);
 
-	PlayerBullet* newBullet = new PlayerBullet();
-	newBullet->Initialize(modelBullet_, camera_, mapChipField_, worldTransform_.translation_, velocity);
-	bullets_.push_back(newBullet);
+	// マウスカーソルの方向に飛ばす。弾数アップしていれば、狙う方向を中心に扇状に広げる
+	const int32_t count = GetBulletCount();
+	const float spread = kBulletSpreadDeg * std::numbers::pi_v<float> / 180.0f;
+	const float baseAngle = std::atan2(aimDirection_.x, aimDirection_.z);
+	for (int32_t i = 0; i < count; ++i) {
+		// 例：3発なら -1, 0, +1 番目の角度
+		float angle = baseAngle + (static_cast<float>(i) - static_cast<float>(count - 1) / 2.0f) * spread;
+		Vector3 direction = {std::sin(angle), 0.0f, std::cos(angle)};
+		Vector3 velocity = calc::Multiply(kBulletSpeed, direction);
+
+		PlayerBullet* newBullet = new PlayerBullet();
+		newBullet->Initialize(modelBullet_, camera_, mapChipField_, worldTransform_.translation_, velocity);
+		newBullet->SetDamage(GetBulletDamage());
+		newBullet->SetEffects(attackEffects_);
+		bullets_.push_back(newBullet);
+	}
+
+	// 撃った瞬間：杖の先が光り、狙う方向へ火の粉がはじける
+	staffGlow_ = std::max(staffGlow_, 0.6f);
+	if (attackEffects_) {
+		Vector3 tip = GetStaffTipPosition();
+		attackEffects_->SpawnFlash(tip, 0.45f, 6, AttackEffects::kSparkColor);
+		for (int32_t i = 0; i < 10; ++i) {
+			float side = (static_cast<float>(i) - 4.5f) * 0.012f;
+			float speed = 0.05f + 0.006f * static_cast<float>(i % 5);
+			Vector3 velocity = {aimDirection_.x * speed + aimDirection_.z * side, 0.02f, aimDirection_.z * speed - aimDirection_.x * side};
+			attackEffects_->Emit(tip, velocity, 8 + i % 4, 0.1f, 0.01f);
+		}
+	}
 }
 
 void Player::UpdateSkills() {
@@ -189,50 +274,319 @@ void Player::UpdateSkills() {
 	// Q: 押している間、火炎放射
 	isChanneling_ = input->PushKey(DIK_Q) && HasEnoughMp(kSkillFlamethrower);
 	if (isChanneling_) {
-		mp_ -= kSkillMpCost[kSkillFlamethrower];
+		mp_ -= GetSkillMpCost(kSkillFlamethrower);
 		UpdateFlamethrower();
 	} else {
 		// 火炎放射していないときだけMPが回復
-		mp_ = std::min(kMaxMp, mp_ + kMpRegen);
+		mp_ = std::min(GetMaxMp(), mp_ + GetMpRegen());
 	}
 
-	// E: 火炎球をカーソル（または指定した敵）の方向へ発射
-	if (input->TriggerKey(DIK_E) && skillCooldownTimers_[kSkillFireball] <= 0 && HasEnoughMp(kSkillFireball)) {
-		mp_ -= kSkillMpCost[kSkillFireball];
-		skillCooldownTimers_[kSkillFireball] = kSkillCooldown[kSkillFireball];
+	// E: 火炎球。杖を大きく振りかぶり、振り下ろしたときにカーソル（または指定した敵）の方向へ発射
+	if (input->TriggerKey(DIK_E) && skillCooldownTimers_[kSkillFireball] <= 0 && HasEnoughMp(kSkillFireball) && pendingSkill_ == PendingSkill::kNone) {
+		mp_ -= GetSkillMpCost(kSkillFireball);
+		skillCooldownTimers_[kSkillFireball] = GetSkillCooldown(kSkillFireball);
+		StartStaffMotion(StaffMotion::kBigSwing);
+		pendingSkill_ = PendingSkill::kFireball;
+		pendingSkillTimer_ = kFireballCastDelay;
+		SoundManager::GetInstance()->PlaySe(Se::kCast);
+	}
+
+	// R: 炎の円。杖を高く掲げ、地面へ突き下ろしたときに自キャラを中心に炎の円を出す
+	if (input->TriggerKey(DIK_R) && skillCooldownTimers_[kSkillFireRing] <= 0 && HasEnoughMp(kSkillFireRing) && pendingSkill_ == PendingSkill::kNone) {
+		mp_ -= GetSkillMpCost(kSkillFireRing);
+		skillCooldownTimers_[kSkillFireRing] = GetSkillCooldown(kSkillFireRing);
+		StartStaffMotion(StaffMotion::kRaise);
+		pendingSkill_ = PendingSkill::kFireRing;
+		pendingSkillTimer_ = kFireRingCastDelay;
+		SoundManager::GetInstance()->PlaySe(Se::kCast);
+	}
+}
+
+void Player::UpdatePendingSkill() {
+	if (pendingSkill_ == PendingSkill::kNone) {
+		return;
+	}
+	// 振りかぶっている間は、杖の先に炎が集まって光が強くなる
+	UpdateCastGather();
+	if (--pendingSkillTimer_ > 0) {
+		return;
+	}
+	if (enemies_ && fireParticles_) {
+		if (pendingSkill_ == PendingSkill::kFireball) {
+			LaunchFireball();
+		} else if (pendingSkill_ == PendingSkill::kFireRing) {
+			LaunchFireRing();
+		}
+	}
+	pendingSkill_ = PendingSkill::kNone;
+}
+
+void Player::LaunchFireball() {
+	// 爆発の範囲とダメージ（大爆発で強化）
+	int32_t powerLevel = upgradeLevels_[kUpgradeFireballPower];
+	float radius = Fireball::kDefaultExplosionRadius + kFireballRadiusPerLevel * static_cast<float>(powerLevel);
+	int32_t damage = Fireball::kDefaultExplosionDamage + kFireballDamagePerLevel * powerLevel;
+
+	// 三連火炎球なら左右にも1発ずつ（振り下ろした瞬間の狙う方向へ）
+	const float spread = kFireballMultiSpreadDeg * std::numbers::pi_v<float> / 180.0f;
+	const float baseAngle = std::atan2(aimDirection_.x, aimDirection_.z);
+	const int32_t count = upgradeLevels_[kUpgradeFireballMulti] > 0 ? 3 : 1;
+	for (int32_t i = 0; i < count; ++i) {
+		float angle = baseAngle + (static_cast<float>(i) - static_cast<float>(count - 1) / 2.0f) * spread;
+		Vector3 direction = {std::sin(angle), 0.0f, std::cos(angle)};
 
 		Fireball* fireball = new Fireball();
-		Vector3 spawnPosition = calc::Add(worldTransform_.translation_, calc::Multiply(0.8f, aimDirection_));
-		fireball->Initialize(modelFire_, camera_, mapChipField_, enemies_, fireParticles_, spawnPosition, aimDirection_);
+		Vector3 spawnPosition = calc::Add(worldTransform_.translation_, calc::Multiply(0.8f, direction));
+		fireball->Initialize(skillModels_.fireball, camera_, mapChipField_, enemies_, spawnPosition, direction);
+		fireball->SetExplosion(radius, damage);
+		fireball->SetEffects(attackEffects_);
 		fireballs_.push_back(fireball);
 	}
 
-	// R: 自キャラを中心に、地面に炎の円を出す
-	if (input->TriggerKey(DIK_R) && skillCooldownTimers_[kSkillFireRing] <= 0 && HasEnoughMp(kSkillFireRing)) {
-		mp_ -= kSkillMpCost[kSkillFireRing];
-		skillCooldownTimers_[kSkillFireRing] = kSkillCooldown[kSkillFireRing];
-
-		FireField* field = new FireField();
-		field->Initialize(enemies_, fireParticles_, worldTransform_.translation_);
-		fireFields_.push_back(field);
+	// 振り下ろした瞬間：杖の先で大きな閃光、火の粉がはじけて画面が少し揺れる
+	staffGlow_ = 1.0f;
+	SoundManager::GetInstance()->PlaySe(Se::kFireballShot);
+	if (attackEffects_) {
+		Vector3 tip = GetStaffTipPosition();
+		attackEffects_->SpawnFlash(tip, 1.0f, 10, AttackEffects::kFlashColor);
+		attackEffects_->Burst(tip, 10, 0.07f, 0.05f, 16, 0.3f);
+		attackEffects_->Shake(0.12f, 8);
 	}
+}
+
+void Player::LaunchFireRing() {
+	// 半径・ダメージ（炎の円 拡大）と持続時間（炎の円 持続）
+	int32_t powerLevel = upgradeLevels_[kUpgradeFireRingPower];
+	float radius = FireField::kDefaultRadius + kFireRingRadiusPerLevel * static_cast<float>(powerLevel);
+	int32_t damage = FireField::kDefaultTickDamage + kFireRingDamagePerLevel * powerLevel;
+	int32_t duration = FireField::kDefaultDuration + kFireRingDurationPerLevel * upgradeLevels_[kUpgradeFireRingQuick];
+
+	FireField* field = new FireField();
+	field->Initialize(enemies_, fireParticles_, worldTransform_.translation_);
+	field->SetParams(radius, duration, damage);
+	fireFields_.push_back(field);
+
+	// 杖を地面に突き下ろした瞬間：足元から炎が噴き上がって画面が揺れる
+	staffGlow_ = 1.0f;
+	SoundManager::GetInstance()->PlaySe(Se::kFireCircle);
+	if (attackEffects_) {
+		const Vector3& center = worldTransform_.translation_;
+		attackEffects_->SpawnFlash({center.x, -0.3f, center.z}, 1.4f, 12, AttackEffects::kFlashColor);
+		attackEffects_->Burst({center.x, -0.3f, center.z}, 28, 0.16f, 0.1f, 24, 0.45f);
+		attackEffects_->Shake(0.35f, 14);
+	}
+}
+
+void Player::UpdateCastGather() {
+	// 光をだんだん強める
+	staffGlow_ = std::max(staffGlow_, std::min(1.0f, staffGlow_ + 0.15f));
+	if (!attackEffects_) {
+		return;
+	}
+	static std::mt19937 engine{std::random_device{}()};
+	std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+	Vector3 tip = GetStaffTipPosition();
+	// 周りから杖の先へ吸い込まれるように火の粉を出す
+	for (int32_t i = 0; i < 8; ++i) {
+		Vector3 offset = {dist(engine) * 0.6f, dist(engine) * 0.4f + 0.2f, dist(engine) * 0.6f};
+		Vector3 start = calc::Add(tip, offset);
+		attackEffects_->Emit(start, calc::Multiply(-0.12f, offset), 8, 0.12f, 0.02f);
+	}
+}
+
+Vector3 Player::GetStaffTipPosition() const {
+	if (!modelStaff_) {
+		return worldTransform_.translation_;
+	}
+	return calc::Transform(kStaffTipOffset, staffWorldTransform_.matWorld_);
+}
+
+// ---- 杖を振る動き ----
+
+namespace {
+// 杖の動きのキーフレーム（t: 経過割合 0～1, arm: 右腕の角度, tilt: 杖の傾き）
+struct StaffKey {
+	float t;
+	float arm;
+	float tilt;
+};
+// 通常攻撃：腕を前に出しながら杖を前へ振り、戻す
+const StaffKey kSwingKeys[] = {{0.0f, 0.2f, 0.1f}, {0.35f, 1.0f, 1.4f}, {1.0f, 0.2f, 0.1f}};
+// 火炎球：腕を頭の上に上げ杖を後ろへ倒して振りかぶる → 前へ大きく振り下ろす（ここで発射）→ 戻す
+const StaffKey kBigSwingKeys[] = {{0.0f, 0.2f, 0.1f}, {0.3f, 2.4f, -0.6f}, {0.45f, 1.1f, 1.7f}, {0.65f, 1.0f, 1.6f}, {1.0f, 0.2f, 0.1f}};
+// 炎の円：杖を立てたまま頭の上に掲げる → 前の地面へ突き下ろす（ここで発動）→ 戻す
+const StaffKey kRaiseKeys[] = {{0.0f, 0.2f, 0.1f}, {0.35f, 2.6f, 0.0f}, {0.47f, 0.9f, 0.15f}, {0.7f, 0.9f, 0.15f}, {1.0f, 0.2f, 0.1f}};
+
+// キーフレームの間をなめらかにつなぐ
+template <size_t N> void SampleStaffKeys(const StaffKey (&keys)[N], float t, float& outArm, float& outTilt) {
+	for (size_t i = 0; i + 1 < N; ++i) {
+		if (t <= keys[i + 1].t) {
+			float local = (t - keys[i].t) / (keys[i + 1].t - keys[i].t);
+			float smooth = local * local * (3.0f - 2.0f * local);
+			outArm = keys[i].arm + (keys[i + 1].arm - keys[i].arm) * smooth;
+			outTilt = keys[i].tilt + (keys[i + 1].tilt - keys[i].tilt) * smooth;
+			return;
+		}
+	}
+	outArm = keys[N - 1].arm;
+	outTilt = keys[N - 1].tilt;
+}
+} // namespace
+
+void Player::StartStaffMotion(StaffMotion motion) {
+	staffMotion_ = motion;
+	switch (motion) {
+	case StaffMotion::kSwing:
+		staffMotionTime_ = kSwingTime;
+		break;
+	case StaffMotion::kBigSwing:
+		staffMotionTime_ = kBigSwingTime;
+		break;
+	case StaffMotion::kRaise:
+		staffMotionTime_ = kRaiseTime;
+		break;
+	default:
+		staffMotionTime_ = 1;
+		break;
+	}
+	staffMotionTimer_ = staffMotionTime_;
+}
+
+void Player::UpdateArms() {
+	++idleTimer_;
+
+	// 目標の角度：構え（ゆっくり揺れる）／火炎放射中は杖と左手を前に突き出す
+	float idleSway = std::sin(static_cast<float>(idleTimer_) * 0.05f) * 0.04f;
+	float targetArm = kArmRestAngle + idleSway;
+	float targetTilt = kStaffRestTilt + idleSway;
+	float targetLeftArm = kLeftArmRestAngle - idleSway;
+	if (isChanneling_) {
+		targetArm = kArmChannelAngle;
+		targetTilt = kStaffChannelTilt;
+		targetLeftArm = kLeftArmChannelAngle;
+	}
+
+	if (staffMotionTimer_ > 0) {
+		// 振る動きの最中はキーフレームどおりに動かす
+		--staffMotionTimer_;
+		float t = 1.0f - static_cast<float>(staffMotionTimer_) / static_cast<float>(staffMotionTime_);
+		switch (staffMotion_) {
+		case StaffMotion::kSwing:
+			SampleStaffKeys(kSwingKeys, t, rightArmAngle_, staffTilt_);
+			break;
+		case StaffMotion::kBigSwing:
+			SampleStaffKeys(kBigSwingKeys, t, rightArmAngle_, staffTilt_);
+			break;
+		case StaffMotion::kRaise:
+			SampleStaffKeys(kRaiseKeys, t, rightArmAngle_, staffTilt_);
+			// 炎の円では左手も上げる
+			targetLeftArm = kLeftArmRestAngle + 1.2f * std::sin(t * std::numbers::pi_v<float>);
+			break;
+		default:
+			break;
+		}
+		if (staffMotionTimer_ <= 0) {
+			staffMotion_ = StaffMotion::kNone;
+		}
+	} else {
+		// 動きがないときは目標へなめらかに近づける
+		rightArmAngle_ += (targetArm - rightArmAngle_) * 0.3f;
+		staffTilt_ += (targetTilt - staffTilt_) * 0.3f;
+	}
+	leftArmAngle_ += (targetLeftArm - leftArmAngle_) * 0.3f;
+
+	// 右腕：肩を軸に回す（X軸回りの回転は + で手が後ろへ行くので、前に上げるときはマイナス）
+	Matrix4x4 rightArm = calc::Multiply(calc::MakeAffineMatrix({1.0f, 1.0f, 1.0f}, {-rightArmAngle_, 0.0f, kArmSpreadAngle * 0.5f}, kRightShoulder), worldTransform_.matWorld_);
+	rightArmWorldTransform_.matWorld_ = rightArm;
+	rightArmWorldTransform_.TransferMatrix();
+
+	// 杖：手の位置に置き、手首を軸に回す。腕の角度を打ち消してから、杖の傾きぶん倒す
+	staffWorldTransform_.matWorld_ = calc::Multiply(calc::MakeAffineMatrix({1.0f, 1.0f, 1.0f}, {rightArmAngle_ + staffTilt_, 0.0f, 0.0f}, kHandOffset), rightArm);
+	staffWorldTransform_.TransferMatrix();
+
+	// 左腕（体の行列に重ねるので、前転すれば一緒に回る）
+	leftArmWorldTransform_.matWorld_ = calc::Multiply(calc::MakeAffineMatrix({1.0f, 1.0f, 1.0f}, {-leftArmAngle_, 0.0f, -kArmSpreadAngle}, kLeftShoulder), worldTransform_.matWorld_);
+	leftArmWorldTransform_.TransferMatrix();
+}
+
+void Player::StopChanneling() {
+	isChanneling_ = false;
+	flameJetBlend_ = 0.0f;
+	UpdateFlameSound();
+}
+
+void Player::UpdateFlameSound() {
+	if (isChanneling_ == isFlameSoundPlaying_) {
+		return;
+	}
+	isFlameSoundPlaying_ = isChanneling_;
+	SoundManager* sound = SoundManager::GetInstance();
+	if (isChanneling_) {
+		// 押し始め：ループを鳴らし始める
+		sound->StartLoop(Loop::kFlame, 0.05f);
+	} else {
+		// 離したとき：ループをすぐ消して、炎がしぼむ余韻を鳴らす
+		sound->StopLoop(Loop::kFlame, 0.1f);
+		sound->PlaySe(Se::kFlameEnd);
+	}
+}
+
+void Player::UpdateFlameJet() {
+	// 火炎放射中は伸び、止めるとすぼまって消える
+	float target = isChanneling_ ? 1.0f : 0.0f;
+	flameJetBlend_ += (target - flameJetBlend_) * kFlameJetRate;
+	if (flameJetBlend_ < 0.01f || !skillModels_.flameJet) {
+		return;
+	}
+
+	// ゆらめき：長さと太さを少しずつ変え、炎の束を向きを軸に回す
+	const float frame = static_cast<float>(idleTimer_);
+	const float halfAngle = kFlameHalfAngleDeg * std::numbers::pi_v<float> / 180.0f;
+	float length = GetFlameRange() * kFlameJetLength * flameJetBlend_ * (1.0f + 0.06f * std::sin(frame * 0.9f));
+	float width = length * std::tan(halfAngle) / kFlameJetModelRadius * (1.0f + 0.08f * std::sin(frame * 1.3f + 1.0f));
+	float roll = frame * 0.25f;
+	float yaw = std::atan2(aimDirection_.x, aimDirection_.z);
+
+	// 向きを軸に回す → 横に広く平たくする → 狙う向きへ回す → 杖の先へ
+	Matrix4x4 matrix = calc::Multiply(calc::MakeRotateZMatrix(roll), calc::MakeScaleMatrix({width, width * kFlameJetFlatten, length}));
+	matrix = calc::Multiply(matrix, calc::MakeRotateYMatrix(yaw));
+	matrix = calc::Multiply(matrix, calc::MakeTranslateMatrix(GetStaffTipPosition()));
+	flameJetTransform_.matWorld_ = matrix;
+	flameJetTransform_.TransferMatrix();
+
+	// 明るく光らせ、すぼまるときは薄くする
+	float flicker = 1.0f + 0.15f * std::sin(frame * 2.1f);
+	flameJetColor_.SetColor({1.5f * flicker, 1.35f * flicker, 1.2f * flicker, flameJetBlend_});
 }
 
 void Player::UpdateFlamethrower() {
 	static std::mt19937 engine{std::random_device{}()};
 	std::uniform_real_distribution<float> spreadDist(-1.0f, 1.0f);
-	std::uniform_real_distribution<float> speedDist(0.28f, 0.36f);
+	// 届く距離が伸びたら、炎も遠くまで飛ぶようにする
+	const float rangeRate = GetFlameRange() / kFlameRange;
+	std::uniform_real_distribution<float> speedDist(0.28f * rangeRate, 0.36f * rangeRate);
 
 	const float kHalfAngle = kFlameHalfAngleDeg * std::numbers::pi_v<float> / 180.0f;
 	const float baseAngle = std::atan2(aimDirection_.x, aimDirection_.z);
 
-	// 見た目：口元から扇形に炎を噴き出す
-	Vector3 origin = calc::Add(worldTransform_.translation_, calc::Multiply(0.6f, aimDirection_));
-	for (int i = 0; i < 4; ++i) {
-		float angle = baseAngle + spreadDist(engine) * kHalfAngle * 0.8f;
-		float speed = speedDist(engine);
-		Vector3 velocity = {std::sin(angle) * speed, 0.0f, std::cos(angle) * speed};
-		fireParticles_->Emit(origin, velocity, 18, 0.3f, 1.2f);
+	// 見た目：前へ突き出した杖の先から扇形に炎を噴き出す（杖も光る）
+	staffGlow_ = std::max(staffGlow_, 0.7f);
+	Vector3 origin = GetStaffTipPosition();
+	if (attackEffects_ && idleTimer_ % 4 == 0) {
+		attackEffects_->SpawnFlash(origin, 0.4f, 6, AttackEffects::kFlashColor);
+	}
+	// 炎の本体はモデル（UpdateFlameJet）。そのまわりに、小さく細かい火の粉をたくさん飛ばす
+	if (attackEffects_) {
+		std::uniform_real_distribution<float> rateDist(0.0f, 1.0f);
+		for (int i = 0; i < kFlameSparkCount; ++i) {
+			float angle = baseAngle + spreadDist(engine) * kHalfAngle;
+			float speed = speedDist(engine) * (0.6f + 0.5f * rateDist(engine));
+			Vector3 velocity = {std::sin(angle) * speed, 0.01f * spreadDist(engine), std::cos(angle) * speed};
+			// 少しずつずらして出し、根元で固まらないようにする
+			Vector3 start = {origin.x + spreadDist(engine) * 0.08f, origin.y + spreadDist(engine) * 0.05f, origin.z + spreadDist(engine) * 0.08f};
+			int32_t life = 12 + static_cast<int32_t>(rateDist(engine) * 10.0f);
+			attackEffects_->Emit(start, velocity, life, 0.15f + 0.1f * rateDist(engine), 0.35f + 0.15f * rateDist(engine));
+		}
 	}
 
 	// 一定間隔で、扇形の範囲内にいる敵にダメージ（自キャラは対象外）
@@ -249,24 +603,83 @@ void Player::UpdateFlamethrower() {
 		Vector3 toEnemy = calc::Subtract(enemy->GetWorldPosition(), worldTransform_.translation_);
 		toEnemy.y = 0.0f;
 		float distance = calc::Length(toEnemy);
-		if (distance > kFlameRange) {
+		if (distance > GetFlameRange()) {
 			continue;
 		}
 		// 密着している敵は角度に関係なく当てる。それ以外は狙う方向との角度で判定
 		if (distance < 0.5f || calc::Dot(calc::Normalize(toEnemy), aimDirection_) >= cosHalfAngle) {
-			enemy->TakeDamage(kFlameDamage);
+			enemy->TakeDamage(GetFlameDamage());
 		}
 	}
 }
 
 float Player::GetSkillCooldownRatio(SkillId skill) const {
-	if (kSkillCooldown[skill] <= 0) {
+	int32_t cooldown = GetSkillCooldown(skill);
+	if (cooldown <= 0) {
 		return 0.0f;
 	}
-	return static_cast<float>(skillCooldownTimers_[skill]) / static_cast<float>(kSkillCooldown[skill]);
+	return std::min(1.0f, static_cast<float>(skillCooldownTimers_[skill]) / static_cast<float>(cooldown));
 }
 
-bool Player::HasEnoughMp(SkillId skill) const { return mp_ >= kSkillMpCost[skill]; }
+bool Player::HasEnoughMp(SkillId skill) const { return mp_ >= GetSkillMpCost(skill); }
+
+// ---- スキル強化 ----
+
+void Player::ApplyUpgrade(UpgradeId id) {
+	if (!CanUpgrade(id)) {
+		return;
+	}
+	++upgradeLevels_[id];
+
+	// 最大HP・最大MPが増えたら、増えたぶんだけ回復する
+	if (id == kUpgradeMaxHp) {
+		Heal(kMaxHpPerLevel);
+	} else if (id == kUpgradeMaxMp) {
+		mp_ = std::min(GetMaxMp(), mp_ + kMaxMpPerLevel);
+	}
+}
+
+void Player::Heal(int32_t amount) {
+	if (isDead_) {
+		return;
+	}
+	hp_ = std::min(GetMaxHp(), hp_ + amount);
+}
+
+int32_t Player::GetMaxHp() const { return kMaxHp + kMaxHpPerLevel * upgradeLevels_[kUpgradeMaxHp]; }
+
+float Player::GetMaxMp() const { return kMaxMp + kMaxMpPerLevel * static_cast<float>(upgradeLevels_[kUpgradeMaxMp]); }
+
+int32_t Player::GetFireInterval() const { return kFireIntervalTable[std::min<size_t>(upgradeLevels_[kUpgradeBulletRapid], kFireIntervalTable.size() - 1)]; }
+
+int32_t Player::GetBulletDamage() const { return kBulletDamage + kBulletDamagePerLevel * upgradeLevels_[kUpgradeBulletPower]; }
+
+int32_t Player::GetBulletCount() const { return 1 + upgradeLevels_[kUpgradeBulletMulti]; }
+
+float Player::GetFlameRange() const { return kFlameRange + kFlameRangePerLevel * static_cast<float>(upgradeLevels_[kUpgradeFlamePower]); }
+
+int32_t Player::GetFlameDamage() const { return kFlameDamage + kFlameDamagePerLevel * upgradeLevels_[kUpgradeFlamePower]; }
+
+float Player::GetSkillMpCost(SkillId skill) const {
+	float cost = kSkillMpCost[skill];
+	if (skill == kSkillFlamethrower) {
+		cost *= 1.0f - kFlameMpCostCutPerLevel * static_cast<float>(upgradeLevels_[kUpgradeFlameEfficiency]);
+	}
+	return cost;
+}
+
+int32_t Player::GetSkillCooldown(SkillId skill) const {
+	int32_t cooldown = kSkillCooldown[skill];
+	if (skill == kSkillFireRing) {
+		float rate = 1.0f - kFireRingCooldownCutPerLevel * static_cast<float>(upgradeLevels_[kUpgradeFireRingQuick]);
+		cooldown = static_cast<int32_t>(static_cast<float>(cooldown) * rate);
+	}
+	return cooldown;
+}
+
+float Player::GetMpRegen() const { return kMpRegen * (1.0f + kMpRegenRatePerLevel * static_cast<float>(upgradeLevels_[kUpgradeMaxMp])); }
+
+float Player::GetLimitRunSpeed() const { return kLimitRunSpeed * (1.0f + kMoveSpeedRatePerLevel * static_cast<float>(upgradeLevels_[kUpgradeMoveSpeed])); }
 
 void Player::StartRoll() {
 	if (isRolling_ || rollCooldownTimer_ > 0) {
@@ -505,7 +918,7 @@ void Player::Move() {
 		// 速度制限（XZ平面の速さで制限）
 		float speed = std::sqrt(velocity_.x * velocity_.x + velocity_.z * velocity_.z);
 		// 火炎放射中は遅くなる
-		float limitSpeed = isChanneling_ ? kLimitRunSpeed * kChannelMoveSpeedRate : kLimitRunSpeed;
+		float limitSpeed = isChanneling_ ? GetLimitRunSpeed() * kChannelMoveSpeedRate : GetLimitRunSpeed();
 		if (speed > limitSpeed) {
 			velocity_.x *= limitSpeed / speed;
 			velocity_.z *= limitSpeed / speed;
@@ -781,6 +1194,7 @@ void Player::TakeDamage(int32_t damage) {
 
 	hp_ -= damage;
 	invincibleTimer_ = kInvincibleTime;
+	SoundManager::GetInstance()->PlaySe(Se::kPlayerHurt);
 
 	// HPが0になったら死亡
 	if (hp_ <= 0) {
@@ -794,6 +1208,14 @@ void Player::Draw() {
 	bool isVisible = !IsInvincible() || (invincibleTimer_ / 4) % 2 == 0;
 	if (isVisible) {
 		model_->Draw(worldTransform_, *camera_);
+		// 両腕と杖
+		if (modelArm_) {
+			modelArm_->Draw(rightArmWorldTransform_, *camera_);
+			modelArm_->Draw(leftArmWorldTransform_, *camera_);
+		}
+		if (modelStaff_) {
+			modelStaff_->Draw(staffWorldTransform_, *camera_, &staffColor_);
+		}
 	}
 
 	// 弾の描画
@@ -804,6 +1226,11 @@ void Player::Draw() {
 	// 火炎球の描画
 	for (Fireball* fireball : fireballs_) {
 		fireball->Draw();
+	}
+
+	// 火炎放射の炎
+	if (flameJetBlend_ >= 0.01f && skillModels_.flameJet) {
+		skillModels_.flameJet->Draw(flameJetTransform_, *camera_, &flameJetColor_);
 	}
 
 	// 炎の描画

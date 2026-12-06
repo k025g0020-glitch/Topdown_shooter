@@ -1,17 +1,24 @@
 #pragma once
 #include "CameraController.h"
-#include "DeathParticles.h"
+#include "CaveTiles.h"
+#include "ClearScreen.h"
+#include "PlayerDeathEffect.h"
 #include "Enemy.h"
-#include "EnemyDeathEffect.h"
+#include "EnemyCorpse.h"
+#include "FireParticles.h"
+#include "AttackEffects.h"
 #include "EnemyBullet.h"
 #include "Fade.h"
 #include "HpGauge.h"
 #include "SkillHud.h"
 #include "KamataEngine.h"
+#include "LevelHud.h"
 #include "MapChipField.h"
 #include "MiniMap.h"
 #include "Player.h"
 #include "Skydome.h"
+#include "UpgradeMenu.h"
+#include "PauseMenu.h"
 #include "calc.h"
 #include <list>
 #include <vector>
@@ -33,16 +40,22 @@ public:
 	void CheckAllCollisions();
 	void ChangePhase();
 	bool IsFinished() const { return finished_; }
+	// ポーズ画面で「ゲーム終了」が選ばれたか（main.cpp でループを抜ける）
+	bool IsExitRequested() const { return exitRequested_; }
 
 private:
 	void UpdatePlayPhase();
 	void UpdateDeathPhase();
+	// マウスカーソルの種類を決める（戦闘中は照準、メニューでは矢印）
+	void UpdateCursorMode();
 	// ステージ（壁ブロック・床・扉）の更新
 	void UpdateStage();
 	// 画面に映る範囲のマスだけ、タイル（壁・床）を並べ直す
 	void UpdateVisibleTiles();
 	// 画面に映る範囲か（x, z: ワールド座標）。描画を省くのに使う
 	bool IsInView(float x, float z, float margin) const;
+	// カメラが見ている地面の点（画面の中心）
+	KamataEngine::Vector3 GetViewCenter() const;
 	// CSVの配置マーカーから自キャラ・敵・ボスを配置する
 	void SpawnFromMap();
 	// 撃破エフェクトの更新（終わったものは削除）
@@ -68,6 +81,25 @@ private:
 	void SpawnGroup(Enemy::Type type, uint32_t xIndex, uint32_t yIndex, uint32_t count);
 	// 敵の弾の更新（消えたものは削除）
 	void UpdateEnemyBullets();
+
+	// ---- レベルアップとスキル強化 ----
+	// 経験値を加える（たまったらレベルアップ）
+	void AddExperience(int32_t amount);
+	// 次のレベルまでに必要な経験値
+	int32_t GetRequiredExperience() const;
+	// レベルアップが残っていれば、強化選択画面を開く
+	void TryOpenUpgradeMenu();
+
+	int32_t level_ = 1;
+	int32_t experience_ = 0;      // 今のレベルになってからためた経験値
+	int32_t pendingLevelUps_ = 0; // まだ強化を選んでいないレベルアップの回数
+	static inline const int32_t kBaseRequiredExperience = 10;  // Lv1 → 2 に必要な経験値
+	static inline const int32_t kRequiredExperienceStep = 5;   // レベルが1上がるごとに増える量
+	static inline const int32_t kLevelUpHeal = 10;             // レベルアップ時のHP回復量
+	UpgradeMenu* upgradeMenu_ = nullptr;
+	// ポーズ画面（ESC で開く。開いている間はゲームを止める。音量設定・ゲーム終了もここから）
+	PauseMenu* pauseMenu_ = nullptr;
+	LevelHud* levelHud_ = nullptr;
 
 	static inline const float kFadeDuration = 1.0f;
 
@@ -99,46 +131,67 @@ private:
 	std::vector<KamataEngine::WorldTransform*> doorBlocks_;   // 閉じた扉の壁
 	int32_t doorRiseTimer_ = 0;
 	static inline const int32_t kDoorRiseTime = 30;           // 壁がせり上がる時間<フレーム>
-	static inline const float kDoorStartOffsetY = -1.2f;      // せり上がる前の高さ（床の下）
+	static inline const float kDoorStartOffsetY = -1.7f;      // せり上がる前の高さ（岩のてっぺんまで床の下に隠れる）
 
 	// クリア演出
 	int32_t clearTimer_ = 0;
-	static inline const int32_t kClearWaitTime = 150;         // ボス撃破からフェードアウトまで<フレーム>
+	static inline const int32_t kClearWaitTime = 120;         // ボス撃破からクリア画面を出すまで<フレーム>
+	ClearScreen* clearScreen_ = nullptr;
 
-	// 床の高さ: 床の上面がキャラの足元(y = -0.4)に来るように配置（cubeを0.5倍 → 高さ1）
-	static inline const float kFloorY = -0.9f;
-	// 壁ブロックの高さ: blockモデルは y = -0.27～0.73 なので、底面を床の上面に合わせる
-	static inline const float kBlockY = -0.125f;
+	// 成績（クリア画面に表示）
+	int32_t playTimeFrames_ = 0; // プレイ時間<フレーム>（強化選択中は数えない）
+	int32_t defeatCount_ = 0;    // 倒した敵の数（ボス・呼び出された手下も含む）
+
 
 	Phase phase_ = Phase::kFadeIn;
 
 	bool finished_ = false;
+	bool exitRequested_ = false;
+	bool exitAfterFade_ = false; // フェードアウト後にゲームを終了する
 
 	// ステージのタイル（壁・床）
 	// マップ全体ぶん作ると重いので、画面に映る範囲のぶんだけ用意して毎フレーム並べ直す
 	std::vector<KamataEngine::WorldTransform*> tilePool_;
-	std::vector<KamataEngine::Model*> tileModels_; // 各タイルに使うモデル（壁 or 床）
+	std::vector<KamataEngine::Model*> tileModels_; // 各タイルに使うモデル（壁の岩 or 床の地面）
+	std::vector<KamataEngine::ObjectColor*> tileColors_; // 各タイルの明るさ（自キャラから離れるほど暗い）
+	KamataEngine::ObjectColor doorColor_;                // 閉じた扉の明るさ
 	uint32_t tileCount_ = 0;                        // 今フレーム使うタイルの数
 	static inline const uint32_t kTilePoolSize = 2200;
 	// タイルを並べる範囲（画面の中心からの距離<マス>）。奥ほど横に広く映るので台形にする
-	// 実際に画面に映る範囲（手前 約10マス・横幅の半分 約16.5、奥 約19マス・横幅の半分 約30）より
+	// 実際に画面に映る範囲（手前 約7マス・横幅の半分 約11.5、奥 約13マス・横幅の半分 約21）より
 	// 3マスほど広くとり、カメラの動きや壁の高さがあっても端が欠けないようにしている
-	static inline const float kViewNear = 13.0f;          // 手前
-	static inline const float kViewFar = 23.0f;           // 奥
-	static inline const float kViewHalfWidthNear = 18.0f; // 手前の端での横幅の半分
-	static inline const float kViewHalfWidthFar = 34.0f;  // 奥の端での横幅の半分
+	static inline const float kViewNear = 10.0f;          // 手前
+	static inline const float kViewFar = 17.0f;           // 奥
+	static inline const float kViewHalfWidthNear = 15.0f; // 手前の端での横幅の半分
+	static inline const float kViewHalfWidthFar = 25.0f;  // 奥の端での横幅の半分
 	// ミニマップ・全体マップ
 	MiniMap* miniMap_ = nullptr;
 
 	uint32_t textureHandle_ = 0;
 
-	KamataEngine::Model* model_ = nullptr;
-	KamataEngine::Model* modelBlock_ = nullptr;
-	KamataEngine::Model* modelFloor_ = nullptr;
+	KamataEngine::Model* model_ = nullptr;            // 自キャラの体
+	KamataEngine::Model* modelWizardStaff_ = nullptr; // 自キャラの右腕と杖
+	KamataEngine::Model* modelWizardArm_ = nullptr;   // 自キャラの左腕
+	CaveTiles* caveTiles_ = nullptr; // 洞窟の壁・床のモデル
+	// 攻撃演出・敵の火の粉を同時に出せる数（細かい火の粉をたくさん出すので多めにする）
+	static inline const uint32_t kEffectParticleCount = 2048;
+	Player::SkillModels skillModels_; // 自キャラのスキルのモデル（炎の舌・火炎球・火炎放射の炎）
 	KamataEngine::Model* modelSkydome_ = nullptr;
-	KamataEngine::Model* modelEnemy_ = nullptr;
+	KamataEngine::Model* modelEnemyChaser_ = nullptr;  // 近接型：骸骨の戦士
+	KamataEngine::Model* modelEnemyShooter_ = nullptr; // 遠距離型：闇の魔術師
+	KamataEngine::Model* modelEnemySwarm_ = nullptr;   // 群れ型：スライム
+	KamataEngine::Model* modelEnemyBoss_ = nullptr;    // ボス：炎の魔人
+	Enemy::LimbModels skeletonLimbs_; // 骸骨の戦士の手足
+	Enemy::LimbModels bossLimbs_;     // 炎の魔人の手足
+	Enemy::MageModels mageParts_;     // 闇の魔術師の裾・腕・玉
+	Enemy::BossFx bossFx_;            // ボスの攻撃演出（火の粉・画面の揺れ）
+	FireParticles* enemyFx_ = nullptr; // 敵の攻撃演出の火の粉
+	AttackEffects* attackEffects_ = nullptr; // 自キャラの攻撃演出（閃光・衝撃波・火花）
+	KamataEngine::Model* modelEnemyBullet_ = nullptr;  // 敵の弾：闇の魔法弾
 	KamataEngine::Model* modelDeathParticle_ = nullptr;
-	KamataEngine::Model* modelBullet_ = nullptr;
+	KamataEngine::Model* modelDust_ = nullptr;      // ボスが倒れるときの土煙
+	KamataEngine::Model* modelBoneShard_ = nullptr; // 骸骨の戦士が崩れるときの骨のかけら
+	KamataEngine::Model* modelBullet_ = nullptr;      // 自分の弾：火の魔法弾
 
 	KamataEngine::Camera camera_;
 
@@ -147,11 +200,14 @@ private:
 	MapChipField* mapChipField_ = nullptr;
 	Player* player_ = nullptr;
 	std::list<Enemy*> enemies_;
-	DeathParticles* deathParticles_ = nullptr;
+	// 自キャラがやられる演出
+	PlayerDeathEffect* playerDeath_ = nullptr;
 	// 敵の弾
 	std::list<EnemyBullet*> enemyBullets_;
-	// 敵の撃破エフェクト
-	std::list<EnemyDeathEffect*> enemyDeathEffects_;
+	// 敵が倒れる演出
+	std::list<EnemyCorpse*> enemyCorpses_;
+	// ボスが倒れる演出（終わるまでクリア画面を出さない）
+	EnemyCorpse* bossCorpse_ = nullptr;
 	Fade* fade_ = nullptr;
 	// 自キャラのHPバー
 	HpGauge* playerHpGauge_ = nullptr;

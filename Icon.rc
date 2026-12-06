@@ -1,0 +1,4 @@
+// Game icon (exe icon and window icon)
+#include "resource.h"
+
+IDI_APP_ICON ICON "icon\\icon.ico"

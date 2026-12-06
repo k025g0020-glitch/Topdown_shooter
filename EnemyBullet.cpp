@@ -15,20 +15,24 @@ void EnemyBullet::Initialize(Model* model, Camera* camera, MapChipField* mapChip
 	worldTransform_.translation_ = position;
 	worldTransform_.scale_ = {kScale, kScale, kScale};
 
-	// 自分の弾と見分けやすい紫色
+	// 色はモデルの色（紫）をそのまま使い、明るさだけ変える
 	objectColor_.Initialize();
-	objectColor_.SetColor({0.8f, 0.3f, 1.0f, 1.0f});
+	objectColor_.SetColor({1.0f, 1.0f, 1.0f, 1.0f});
 }
 
 void EnemyBullet::Update() {
 	// 移動
 	worldTransform_.translation_ = calc::Add(worldTransform_.translation_, velocity_);
 
-	// 回転させ、少し脈打つように大きさを変えて目立たせる
+	// 輪が回って見えるよう回転させ、脈打つように大きさと明るさを変えて目立たせる
 	++frameCount_;
-	worldTransform_.rotation_ = calc::Add(worldTransform_.rotation_, {0.1f, 0.15f, 0.0f});
-	float scale = kScale * (1.0f + 0.15f * std::sin(static_cast<float>(frameCount_) * 0.4f));
+	worldTransform_.rotation_ = calc::Add(worldTransform_.rotation_, {0.08f, 0.2f, 0.05f});
+	float pulse = std::sin(static_cast<float>(frameCount_) * kPulseSpeed);
+	float scale = kScale * (1.0f + 0.1f * pulse);
 	worldTransform_.scale_ = {scale, scale, scale};
+	// 明るさ 1.0～1.6（1 より大きいと光って見える）
+	float brightness = 1.3f + 0.3f * pulse;
+	objectColor_.SetColor({brightness, brightness, brightness, 1.0f});
 
 	// 壁ブロックに入ったら消える
 	MapChipField::IndexSet index = mapChipField_->GetMapChipIndexByPosition(worldTransform_.translation_);

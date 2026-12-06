@@ -33,23 +33,26 @@ void FireField::Update() {
 	}
 
 	++timer_;
-	if (timer_ >= kDuration) {
+	if (timer_ >= duration_) {
 		isDead_ = true;
 		return;
 	}
 
 	// 発動直後は中心から外へ広がる
-	float radius = kRadius * std::min(1.0f, static_cast<float>(timer_) / static_cast<float>(kSpreadTime));
+	float radius = radius_ * std::min(1.0f, static_cast<float>(timer_) / static_cast<float>(kSpreadTime));
 	const float kTwoPi = 2.0f * std::numbers::pi_v<float>;
 
-	// 見た目：円の縁に炎を並べる
-	for (int i = 0; i < 6; ++i) {
+	// 見た目：円の縁に炎を並べる（円が大きいほど数を増やす）
+	const float sizeRate = radius_ / kDefaultRadius;
+	const int numEdge = static_cast<int>(6.0f * sizeRate);
+	const int numInner = static_cast<int>(4.0f * sizeRate * sizeRate);
+	for (int i = 0; i < numEdge; ++i) {
 		float angle = RandomRange(0.0f, kTwoPi);
 		Vector3 pos = {center_.x + std::cos(angle) * radius, kGroundY, center_.z + std::sin(angle) * radius};
 		fireParticles_->Emit(pos, {0.0f, RandomRange(0.02f, 0.06f), 0.0f}, 20, 0.6f, 0.1f);
 	}
 	// 見た目：円の内側にもまばらに炎を出す（sqrtで中心に偏らないようにする）
-	for (int i = 0; i < 4; ++i) {
+	for (int i = 0; i < numInner; ++i) {
 		float angle = RandomRange(0.0f, kTwoPi);
 		float r = radius * std::sqrt(RandomRange(0.0f, 1.0f));
 		Vector3 pos = {center_.x + std::cos(angle) * r, kGroundY, center_.z + std::sin(angle) * r};
@@ -66,7 +69,7 @@ void FireField::Update() {
 			Vector3 diff = calc::Subtract(enemy->GetWorldPosition(), center_);
 			diff.y = 0.0f;
 			if (calc::Length(diff) <= radius) {
-				enemy->TakeDamage(kTickDamage);
+				enemy->TakeDamage(tickDamage_);
 			}
 		}
 	}

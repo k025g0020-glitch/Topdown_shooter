@@ -1,7 +1,8 @@
 #include "Fireball.h"
 #include "Enemy.h"
-#include "FireParticles.h"
+#include "AttackEffects.h"
 #include "MapChipField.h"
+#include "SoundManager.h"
 #include "calc.h"
 #include <cmath>
 #include <numbers>
@@ -17,22 +18,24 @@ float RandomRange(float min, float max) {
 }
 } // namespace
 
-void Fireball::Initialize(Model* model, Camera* camera, MapChipField* mapChipField, const std::list<Enemy*>* enemies, FireParticles* fireParticles, const Vector3& position,
-                          const Vector3& direction) {
+void Fireball::Initialize(Model* model, Camera* camera, MapChipField* mapChipField, const std::list<Enemy*>* enemies, const Vector3& position, const Vector3& direction) {
 	model_ = model;
 	camera_ = camera;
 	mapChipField_ = mapChipField;
 	enemies_ = enemies;
-	fireParticles_ = fireParticles;
 
 	worldTransform_.Initialize();
 	worldTransform_.translation_ = position;
 	worldTransform_.scale_ = {kScale, kScale, kScale};
 
 	objectColor_.Initialize();
-	objectColor_.SetColor({1.0f, 0.5f, 0.1f, 1.0f});
+	objectColor_.SetColor({1.3f, 1.2f, 1.1f, 1.0f});
 
 	velocity_ = calc::Multiply(kSpeed, direction);
+
+	// 出した瞬間の行列を決めておく（最初の Update より先に描かれても、正しい位置に出るように）
+	worldTransform_.matWorld_ = calc::MakeAffineMatrix(worldTransform_.scale_, worldTransform_.rotation_, worldTransform_.translation_);
+	worldTransform_.TransferMatrix();
 }
 
 void Fireball::Update() {
@@ -42,13 +45,20 @@ void Fireball::Update() {
 
 	// 移動
 	worldTransform_.translation_ = calc::Add(worldTransform_.translation_, velocity_);
-	// 回転させて燃えている感じを出す
+	// 回転させて燃えている感じを出す。大きさと明るさも脈打たせる
 	worldTransform_.rotation_ = calc::Add(worldTransform_.rotation_, {0.15f, 0.2f, 0.1f});
+	++frameCount_;
+	float pulse = std::sin(static_cast<float>(frameCount_) * 0.6f);
+	float scale = kScale * (1.0f + 0.12f * pulse);
+	worldTransform_.scale_ = {scale, scale, scale};
+	// モデルに炎の色が付いているので、明るさだけ変える（1 より大きいと光って見える）
+	objectColor_.SetColor({1.3f + 0.3f * pulse, 1.2f + 0.25f * pulse, 1.1f + 0.2f * pulse, 1.0f});
 
-	// 炎の尾を引く
-	for (int i = 0; i < 3; ++i) {
-		Vector3 offset = {RandomRange(-0.4f, 0.4f), RandomRange(-0.4f, 0.4f), RandomRange(-0.4f, 0.4f)};
-		fireParticles_->Emit(calc::Add(worldTransform_.translation_, offset), calc::Multiply(-0.1f, velocity_), 20, 0.7f, 0.1f);
+	// 小さく細かい火の粉で炎の尾を引く
+	for (int i = 0; i < kTrailCount && effects_; ++i) {
+		Vector3 offset = {RandomRange(-0.35f, 0.35f), RandomRange(-0.35f, 0.35f), RandomRange(-0.35f, 0.35f)};
+		Vector3 velocity = calc::Add(calc::Multiply(RandomRange(-0.15f, -0.05f), velocity_), {RandomRange(-0.01f, 0.01f), RandomRange(0.0f, 0.02f), RandomRange(-0.01f, 0.01f)});
+		effects_->Emit(calc::Add(worldTransform_.translation_, offset), velocity, static_cast<int32_t>(RandomRange(12.0f, 24.0f)), RandomRange(0.25f, 0.4f), 0.02f);
 	}
 
 	worldTransform_.matWorld_ = calc::MakeAffineMatrix(worldTransform_.scale_, worldTransform_.rotation_, worldTransform_.translation_);
@@ -79,6 +89,7 @@ void Fireball::Update() {
 
 void Fireball::Explode() {
 	isDead_ = true;
+	SoundManager::GetInstance()->PlaySe(Se::kExplosion);
 	const Vector3& center = worldTransform_.translation_;
 
 	// 爆発範囲内（XZ平面の距離）の敵にダメージ。自キャラは対象外
@@ -88,18 +99,26 @@ void Fireball::Explode() {
 		}
 		Vector3 diff = calc::Subtract(enemy->GetWorldPosition(), center);
 		diff.y = 0.0f;
-		if (calc::Length(diff) <= kExplosionRadius) {
-			enemy->TakeDamage(kExplosionDamage);
+		if (calc::Length(diff) <= explosionRadius_) {
+			enemy->TakeDamage(explosionDamage_);
 		}
 	}
 
-	// 爆発の見た目：全方向に炎を飛び散らせる
-	const int kNumBurst = 50;
+	// 爆発の見た目：全方向に炎を飛び散らせる（爆発範囲が広いほど遠くまで・多く）
+	const float sizeRate = explosionRadius_ / kDefaultExplosionRadius;
+	// 大きな閃光が光って、画面が揺れる
+	if (effects_) {
+		effects_->SpawnFlash(center, 1.6f * sizeRate, 14, AttackEffects::kFlashColor);
+		effects_->SpawnFlash(center, 0.9f * sizeRate, 8, AttackEffects::kSparkColor);
+		effects_->Shake(0.22f * sizeRate, 12);
+	}
+	// 小さく細かい火の粉をたくさん飛び散らせる（速さ・大きさ・寿命をばらつかせ、もこもこした爆炎に見せる）
+	const int kNumBurst = effects_ ? static_cast<int>(static_cast<float>(kExplosionParticleCount) * sizeRate) : 0;
 	for (int i = 0; i < kNumBurst; ++i) {
 		float angle = RandomRange(0.0f, 2.0f * std::numbers::pi_v<float>);
-		float speed = RandomRange(0.1f, 0.25f);
-		Vector3 velocity = {std::cos(angle) * speed, RandomRange(0.0f, 0.15f), std::sin(angle) * speed};
-		fireParticles_->Emit(center, velocity, 30, 1.2f, 0.2f);
+		float speed = RandomRange(0.03f, 0.28f) * sizeRate;
+		Vector3 velocity = {std::cos(angle) * speed, RandomRange(0.0f, 0.16f), std::sin(angle) * speed};
+		effects_->Emit(center, velocity, static_cast<int32_t>(RandomRange(18.0f, 36.0f)), RandomRange(0.45f, 0.7f), 0.03f);
 	}
 }
 

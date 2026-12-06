@@ -1,6 +1,8 @@
 #pragma once
 #include "KamataEngine.h"
 #include "CollisionMapInfo.h"
+#include "EnemyCorpse.h"
+#include <array>
 #include <cassert>
 #include <functional>
 #include <list>
@@ -8,6 +10,7 @@
 class MapChipField;
 class Player;
 class EnemyBullet;
+class FireParticles;
 
 class Enemy {
 public:
@@ -31,7 +34,37 @@ public:
 		modelBullet_ = bulletModel;
 	}
 
+	// 二足歩行の敵（骸骨の戦士・ボス）の手足のモデル
+	// 歩くときに脚と腕を動かすため、胴体とは別のモデルになっている
+	struct LimbModels {
+		KamataEngine::Model* thigh = nullptr; // 太もも（付け根が原点）
+		KamataEngine::Model* shin = nullptr;  // すねと足（ひざが原点）
+		KamataEngine::Model* arm = nullptr;   // 腕（肩が原点）
+	};
+	void SetLimbModels(const LimbModels& limbModels) { limbModels_ = limbModels; }
+
+	// 闇の魔術師の部品のモデル（ローブの裾・両腕・魔法の玉を動かすため、胴体とは別のモデル）
+	struct MageModels {
+		KamataEngine::Model* hem = nullptr;  // ローブの裾（腰が原点）
+		KamataEngine::Model* arms = nullptr; // 両腕（肩の高さが原点）
+		KamataEngine::Model* orb = nullptr;  // 魔法の玉（中心が原点）
+	};
+	void SetMageModels(const MageModels& mageModels) { mageModels_ = mageModels; }
+
+	// ボスの攻撃演出に使うもの（火の粉、画面の揺れ）
+	struct BossFx {
+		FireParticles* particles = nullptr;         // 火の粉（GameScene が更新・描画する）
+		std::function<void(float, int32_t)> shake;  // 画面を揺らす（強さ, フレーム数）
+	};
+	void SetBossFx(const BossFx& bossFx) { bossFx_ = bossFx; }
+
 	Type GetType() const { return type_; }
+	// 効果音の音量の倍率（自キャラから遠いほど小さい。画面外ではほぼ聞こえない）
+	float GetSoundVolume() const;
+
+	// 倒れる演出の設定を作る（倒された瞬間の姿の部品・位置・向き）
+	// knockDirection: 吹き飛ぶ向き（XZ平面の単位ベクトル）
+	EnemyCorpse::Setup MakeCorpseSetup(const KamataEngine::Vector3& knockDirection) const;
 
 	// ---- ボス用 ----
 	// ボス戦を開始する（眠っているボスが目を覚ます）
@@ -39,6 +72,8 @@ public:
 	// 目を覚ましているか（眠っている間は攻撃してこず、ダメージも受けない）
 	bool IsBossAwake() const { return type_ == Type::kBoss && bossState_ != BossState::kSleep; }
 	int32_t GetMaxHp() const { return param_.maxHp; }
+	// 倒したときにもらえる経験値
+	int32_t GetExperience() const { return param_.experience; }
 	// 手下を呼び出すときの生成処理を設定（GameScene が敵を生成する）
 	void SetSpawnCallback(std::function<void(Type, const KamataEngine::Vector3&)> callback) { spawnCallback_ = callback; }
 
@@ -106,6 +141,29 @@ private:
 	// 判定結果を反映して移動
 	void ApplyMove(const CollisionMapInfo& info);
 
+	// ---- 二足歩行のアニメーション ----
+	// 手足を動かして歩く種類か
+	bool IsBiped() const { return type_ == Type::kChaser || type_ == Type::kBoss; }
+	// 歩く周期を進める（speed: 今の移動の速さ）
+	void UpdateWalkCycle(float speed);
+	// 胴体と手足の行列を計算する（scale, translation: 見た目の大きさと位置）
+	void UpdateBipedMatrices(const KamataEngine::Vector3& scale, const KamataEngine::Vector3& translation);
+
+	// ---- 闇の魔術師のアニメーション ----
+	bool HasMageParts() const { return type_ == Type::kShooter && mageModels_.hem && mageModels_.arms && mageModels_.orb; }
+	// 体の傾き・腕の持ち上げ・玉の回転を進める
+	void UpdateMagePose();
+	// 胴体・裾・腕・玉の行列を計算する
+	void UpdateMageMatrices(const KamataEngine::Vector3& scale, const KamataEngine::Vector3& translation);
+
+	// ---- スライムのアニメーション ----
+	// 跳ねる周期を進める
+	void UpdateSlimeHop(float speed);
+	// 跳ねる周期のどこにいるかで、移動の速さを変える（空中で進み、地面では止まり気味）
+	float GetSlimeMoveFactor() const;
+	// 跳ねる高さ・つぶれ具合（正でつぶれる、負でのびる）・前への傾きを計算する
+	void CalcSlimePose(float& height, float& squash, float& lean) const;
+
 	void OnWallCollision(const CollisionMapInfo& info);
 
 	// 角の座標計算関数
@@ -136,6 +194,7 @@ private:
 		float scale;            // 見た目の大きさ
 		float width;            // 当たり判定の幅・奥行き
 		KamataEngine::Vector4 color; // 色
+		int32_t experience;     // 倒したときの経験値
 	};
 	static Param GetParam(Type type);
 
@@ -166,7 +225,16 @@ private:
 	KamataEngine::Model* modelBullet_ = nullptr;
 	static inline const float kShooterNearDistance = 5.0f; // これより近いと離れる
 	static inline const float kShooterFarDistance = 8.0f;  // これより遠いと近づく
-	static inline const int32_t kShootInterval = 100;      // 撃つ間隔<フレーム>
+	// 光らせる色（モデルの色に掛け算するので、1 より大きいと明るくなる）
+	static inline const KamataEngine::Vector4 kHighlightColor = {1.6f, 1.6f, 0.7f, 1.0f};  // カーソルが乗っている・狙っている
+	static inline const KamataEngine::Vector4 kChargeFlashColor = {2.5f, 2.5f, 2.5f, 1.0f}; // 攻撃の溜め（白く光る）
+	static inline const KamataEngine::Vector4 kHitFlashColor = {2.2f, 0.5f, 0.4f, 1.0f};   // 被弾（赤く光る）
+	// 種類ごとの見た目の動き
+	static inline const float kFloatHeight = 0.08f;      // 闇の魔術師が浮く高さ
+	static inline const float kFloatAmplitude = 0.04f;   // 上下に揺れる幅
+	static inline const float kSlimeSquashIdle = 0.04f;   // スライムの弾み（止まっているとき）
+
+	static inline const int32_t kShootInterval = 80;       // 撃つ間隔<フレーム>
 	static inline const int32_t kShootChargeTime = 30;     // 撃つ前の溜め<フレーム>（この間は止まって光る）
 	static inline const float kEnemyBulletSpeed = 0.18f;
 	int32_t shootTimer_ = kShootInterval;
@@ -213,10 +281,105 @@ private:
 	static inline const float kBossSummonRadius = 2.5f;      // 手下を出す距離
 	static inline const float kBossHitScale = 1.05f;         // 被弾時の膨らみ（大きいので控えめに）
 
+	// ---- ボスの攻撃演出（EnemyBoss.cpp） ----
+	// ボスの身ぶり（歩く動きに足す）
+	struct BossPose {
+		float armX[2] = {};  // 腕を前後に振る角度 [0]右 [1]左（負で前・上へ上がる）
+		float armZ[2] = {};  // 腕を横に開く角度（正で外へ）
+		float lean = 0.0f;   // 前への傾き（負でのけぞる）
+		float crouch = 0.0f; // 身をかがめる（ひざを曲げる）角度
+	};
+	// 今の行動に合った身ぶりへ少しずつ近づける
+	void UpdateBossPose();
+	// 攻撃の溜め・すきの火の粉を出す
+	void UpdateBossFx();
+	// 火の粉を周りへ飛び散らせる（speed: 横への速さ, upSpeed: 上への速さ）
+	void EmitBossBurst(const KamataEngine::Vector3& center, int32_t count, float speed, float upSpeed, int32_t life, float size);
+	void BossShake(float power, int32_t frames);
+	// 足元から heightRatio（等倍のときの高さ）だけ上の点
+	KamataEngine::Vector3 GetBossPoint(float heightRatio) const;
+	// こぶしの位置 [0]右 [1]左
+	KamataEngine::Vector3 GetBossHandPosition(size_t index) const;
+	// 正面の向き（XZ平面の単位ベクトル）
+	KamataEngine::Vector3 GetFacingDirection() const;
+
+	BossFx bossFx_;
+	BossPose bossPose_;
+
+	static inline const float kBossPoseRate = 0.15f; // 身ぶりの変わる速さ
+
 	// 前のフレームで壁に当たったか（突進の停止に使う）
 	bool lastHitWall_ = false;
 	// 点滅などのアニメーション用カウンタ
 	int32_t animFrame_ = 0;
+
+	// ---- 二足歩行 ----
+	// 種類ごとの手足のつなぎ目（モデルを作るスクリプトと合わせてある。等倍のときの座標）
+	struct LimbLayout {
+		float hipX;         // 脚の付け根の左右の位置
+		float hipY;         // 脚の付け根の高さ
+		float thighLength;  // 付け根からひざまでの長さ
+		float legLength;    // 付け根から足の裏までの長さ
+		bool hasArm[2];               // 腕を動かすか [0]右 [1]左
+		KamataEngine::Vector3 shoulder[2]; // 肩の位置 [0]右 [1]左
+		bool armMirror[2];            // 腕のモデルを左右反転して使うか
+	};
+	static const LimbLayout& GetLimbLayout(Type type);
+
+	LimbModels limbModels_;
+	// [0]右 [1]左
+	std::array<KamataEngine::WorldTransform, 2> thighTransforms_;
+	std::array<KamataEngine::WorldTransform, 2> shinTransforms_;
+	std::array<KamataEngine::WorldTransform, 2> armTransforms_;
+	// 歩く動きの強さ（0 = 立ち止まる → 1 = 歩く）。急に止まらないよう少しずつ変える
+	float walkBlend_ = 0.0f;
+
+	static inline const float kHipSwing = 0.55f;      // 脚を前後に振る角度<ラジアン>
+	static inline const float kKneeBend = 0.9f;       // 脚を前に出すときにひざを曲げる角度<ラジアン>
+	static inline const float kArmSwing = 0.45f;      // 腕を前後に振る角度<ラジアン>
+	static inline const float kBodyRoll = 0.06f;      // 体重を乗せる側へ体を傾ける角度<ラジアン>
+	static inline const float kWalkLean = 0.12f;      // 歩くときの前かがみの角度<ラジアン>
+	static inline const float kWalkCadence = 0.13f;   // 歩く速さに対する足の運びの速さ
+	static inline const float kWalkCadenceMax = 0.06f; // 足の運びの上限<周期/フレーム>
+	static inline const float kWalkBlendRate = 0.15f; // 歩き ⇔ 立ち止まりの切り替えの速さ
+
+	// ---- 闇の魔術師 ----
+	MageModels mageModels_;
+	KamataEngine::WorldTransform mageHemTransform_;
+	KamataEngine::WorldTransform mageArmsTransform_;
+	KamataEngine::WorldTransform mageOrbTransform_;
+	KamataEngine::ObjectColor orbColor_; // 魔法の玉は体より明るく光らせる
+	float mageLean_ = 0.0f;     // 前後の傾き（進む方向へ傾く）
+	float mageRoll_ = 0.0f;     // 左右の傾き
+	float mageArmRaise_ = 0.0f; // 腕の持ち上げ（0 = 下ろす → 1 = 攻撃の溜めで持ち上げる）
+	float orbSpin_ = 0.0f;      // 玉の回転角
+	int32_t mageCastTimer_ = 0; // 弾を撃った直後の演出の残り時間<フレーム>
+
+	static inline const float kMageShoulderY = 0.12f;      // 腕の付け根の高さ（モデルと合わせる）
+	static inline const float kMageWaistY = -0.1f;         // 裾の付け根の高さ（モデルと合わせる）
+	static inline const KamataEngine::Vector3 kMageOrbOffset = {0.0f, -0.06f, 0.27f}; // 腕の付け根から見た玉の位置
+	static inline const float kMageLean = 0.25f;           // 進む方向へ傾く角度<ラジアン>
+	static inline const float kMageRoll = 0.18f;           // 横へ動くときに傾く角度<ラジアン>
+	static inline const float kMageTiltRate = 0.08f;       // 傾きの変わる速さ
+	static inline const float kMageHemTrail = 0.9f;        // 裾が体の傾きより遅れてなびく割合
+	static inline const float kMageArmRaiseAngle = 0.8f;   // 溜めで腕を持ち上げる角度<ラジアン>
+	static inline const float kMageOrbChargeScale = 0.9f;  // 溜めで玉が大きくなる割合
+	static inline const int32_t kMageCastTime = 14;        // 撃った直後の演出の長さ<フレーム>
+	static inline const float kMageCastKick = 0.3f;        // 撃った反動で体がのけぞる角度<ラジアン>
+
+	// ---- スライム ----
+	bool slimeHopping_ = false; // 跳ねている途中か
+	float slimeHopPhase_ = 0.0f; // 1回の跳ねの進み具合（0→1）
+	static inline const float kSlimeCrouchEnd = 0.2f;   // ここまで：しゃがんで力をためる
+	static inline const float kSlimeLandStart = 0.75f;  // ここから：着地してぷるんと揺れる（間は空中）
+	// 効果音が聞こえる距離<マス>
+	static inline const float kSoundNear = 8.0f;  // ここまでは最大の音量
+	static inline const float kSoundFar = 18.0f;  // ここで聞こえなくなる
+	static inline const float kSlimeHopRate = 1.0f / 22.0f;    // 全速力のときの跳ねの速さ<周期/フレーム>
+	static inline const float kSlimeHopRateMin = 1.0f / 40.0f; // ゆっくり動くときの跳ねの速さ
+	static inline const float kSlimeHopHeight = 0.6f;   // 跳ねる高さ（等倍のとき）
+	static inline const float kSlimeGroundMove = 0.3f;  // 地面にいる間の移動の割合
+	static inline const float kSlimeAirMove = 1.6f;     // 空中にいる間の移動の割合（平均するとほぼ等速）
 
 	// 当たり判定サイズ
 	float width_ = 0.8f;
@@ -227,9 +390,7 @@ private:
 	// 壁接触時の速度減衰率
 	static inline const float kAttenuationWall = 0.2f;
 
-	// アニメーション
-	static inline const float kWalkMotionAngleStart = 30.0f;
-	static inline const float kWalkMotionAngleEnd = 30.0f;
+	// アニメーション（歩く・浮く・跳ねる周期。敵ごとに開始をずらす）
 	float walkTimer_ = 0.0f;
 
 	bool isDead_ = false;

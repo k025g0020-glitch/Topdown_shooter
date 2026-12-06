@@ -1,19 +1,49 @@
 #include "GameScene.h"
+#include "MouseCursor.h"
+#include "SoundManager.h"
 #include <algorithm>
+#include <random>
 
 using namespace KamataEngine;
 
 void GameScene::Initialize() {
-	model_ = Model::CreateFromOBJ("player", true);
-	modelEnemy_ = Model::CreateFromOBJ("enemy", true);
-	modelBlock_ = Model::CreateFromOBJ("block", true);
-	modelFloor_ = Model::CreateFromOBJ("cube", true);
+	// 自キャラ：黒いローブの魔法使い（体・杖を持つ右腕・左腕は別のモデル）
+	model_ = Model::CreateFromOBJ("wizard", false);
+	modelWizardStaff_ = Model::CreateFromOBJ("wizardStaff", false);
+	modelWizardArm_ = Model::CreateFromOBJ("wizardArm", false);
+	// 敵のモデル（種類ごと）
+	modelEnemyChaser_ = Model::CreateFromOBJ("enemySkeleton", false); // 近接型：骸骨の戦士
+	modelEnemyShooter_ = Model::CreateFromOBJ("enemyMage", false);    // 遠距離型：闇の魔術師
+	modelEnemySwarm_ = Model::CreateFromOBJ("enemySlime", false);     // 群れ型：スライム
+	modelEnemyBoss_ = Model::CreateFromOBJ("enemyBoss", false);       // ボス：炎の魔人
+	// 二足歩行の敵の手足（歩くときに動かすので胴体とは別のモデル）
+	skeletonLimbs_.thigh = Model::CreateFromOBJ("enemySkeletonThigh", false);
+	skeletonLimbs_.shin = Model::CreateFromOBJ("enemySkeletonShin", false);
+	skeletonLimbs_.arm = Model::CreateFromOBJ("enemySkeletonArm", false);
+	bossLimbs_.thigh = Model::CreateFromOBJ("enemyBossThigh", false);
+	bossLimbs_.shin = Model::CreateFromOBJ("enemyBossShin", false);
+	bossLimbs_.arm = Model::CreateFromOBJ("enemyBossArm", false);
+	// 闇の魔術師の部品（ローブの裾・両腕・魔法の玉）
+	mageParts_.hem = Model::CreateFromOBJ("enemyMageHem", false);
+	mageParts_.arms = Model::CreateFromOBJ("enemyMageArms", false);
+	mageParts_.orb = Model::CreateFromOBJ("enemyMageOrb", false);
+	modelEnemyBullet_ = Model::CreateFromOBJ("enemyBullet", false);   // 敵の弾：闇の魔法弾
+	// 洞窟の壁（岩）・床（地面）
+	caveTiles_ = new CaveTiles();
+	caveTiles_->Initialize();
 	modelSkydome_ = Model::CreateFromOBJ("skydome", true);
 	modelDeathParticle_ = Model::CreateFromOBJ("deathParticle", true);
-	// 弾のモデル（小さな立方体のdeathParticleモデルを流用）
-	modelBullet_ = Model::CreateFromOBJ("deathParticle", true);
-	// 火炎球・炎のパーティクル用モデル（同じく deathParticle を色付けして使う）
+	// 敵が倒れるときのパーティクル（ボスの土煙・骸骨の骨のかけら）
+	modelDust_ = Model::CreateFromOBJ("dustPuff", false);
+	modelBoneShard_ = Model::CreateFromOBJ("boneShard", false);
+	// 自分の弾のモデル：火の魔法弾
+	modelBullet_ = Model::CreateFromOBJ("playerBullet", false);
+	// 敵の火の粉・閃光などのパーティクル用モデル（deathParticle を色付けして使う）
 	modelFire_ = Model::CreateFromOBJ("deathParticle", true);
+	// 自キャラのスキルのモデル
+	skillModels_.flame = Model::CreateFromOBJ("skillFlame", false);
+	skillModels_.fireball = Model::CreateFromOBJ("skillFireball", false);
+	skillModels_.flameJet = Model::CreateFromOBJ("skillFlameJet", false);
 
 	// カメラの初期化は CameraController::Initialize で行う
 	debugCamera_ = new DebugCamera(1280, 720);
@@ -24,15 +54,34 @@ void GameScene::Initialize() {
 	mapChipField_ = new MapChipField;
 	mapChipField_->LoadMapChipCsv("Resources/blocks.csv");
 
+	// 敵の攻撃演出の火の粉と画面の揺れ（ボスに渡す。敵を出す前に用意する）
+	enemyFx_ = new FireParticles();
+	enemyFx_->Initialize(modelFire_, &camera_, mapChipField_, kEffectParticleCount);
+	bossFx_.particles = enemyFx_;
+	// 自キャラの攻撃演出（閃光は炎の玉のモデル）
+	attackEffects_ = new AttackEffects();
+	attackEffects_->Initialize(modelFire_, &camera_, enemyFx_, [this](float power, int32_t frames) {
+		if (cameraController_) {
+			cameraController_->Shake(power, frames);
+		}
+	});
+	bossFx_.shake = [this](float power, int32_t frames) {
+		if (cameraController_) {
+			cameraController_->Shake(power, frames);
+		}
+	};
+
 	// 自キャラ（位置は SpawnFromMap で CSV のスタート地点に置く）
 	player_ = new Player();
 	player_->Initialize(model_, &camera_, mapChipField_, {});
 	player_->SetMapChipField(mapChipField_);
 	player_->SetBulletModel(modelBullet_);
+	player_->SetArmModels(modelWizardStaff_, modelWizardArm_);
+	player_->SetAttackEffects(attackEffects_);
 	// 敵の上で左クリックして狙えるよう、敵リストを渡す
 	player_->SetEnemies(&enemies_);
 	// スキルの初期化
-	player_->InitializeSkills(modelFire_);
+	player_->InitializeSkills(skillModels_);
 
 	// CSVの配置マーカーから、スタート地点・敵の集団・ボスを配置
 	SpawnFromMap();
@@ -52,20 +101,30 @@ void GameScene::Initialize() {
 		}
 	}
 
+	// 壁の奥行きを調べておく（奥の壁は描かずに真っ暗にする。扉のマスは床として扱う）
+	caveTiles_->BuildWallDepth(*mapChipField_, isDoorCell_);
+	// マップの外（空）も真っ暗にする
+	skydome_->SetColor({0.0f, 0.0f, 0.0f, 1.0f});
+
 	// ステージのタイルを用意（画面に映る範囲ぶんだけ）
 	tilePool_.reserve(kTilePoolSize);
+	tileColors_.reserve(kTilePoolSize);
 	for (uint32_t i = 0; i < kTilePoolSize; ++i) {
 		WorldTransform* tile = new WorldTransform();
 		tile->Initialize();
 		tilePool_.push_back(tile);
+		ObjectColor* color = new ObjectColor();
+		color->Initialize();
+		tileColors_.push_back(color);
 	}
 	tileModels_.assign(kTilePoolSize, nullptr);
+	doorColor_.Initialize();
 
 	// ミニマップ・全体マップ
 	miniMap_ = new MiniMap();
 	miniMap_->Initialize(mapChipField_);
 
-	deathParticles_ = nullptr;
+	playerDeath_ = nullptr;
 
 	cameraController_ = new CameraController();
 	cameraController_->Initialize(&camera_);
@@ -103,11 +162,27 @@ void GameScene::Initialize() {
 	skillHud_->Initialize();
 	skillHud_->Update(*player_);
 
+	// レベル・経験値バーと、レベルアップ時の強化選択画面
+	levelHud_ = new LevelHud();
+	levelHud_->Initialize();
+	upgradeMenu_ = new UpgradeMenu();
+	upgradeMenu_->Initialize();
+	pauseMenu_ = new PauseMenu();
+	pauseMenu_->Initialize();
+	// クリア画面
+	clearScreen_ = new ClearScreen();
+	clearScreen_->Initialize();
+
 	fade_ = new Fade();
 	fade_->Initialize();
 	fade_->Start(Fade::Status::FadeIn, kFadeDuration);
 
 	phase_ = Phase::kFadeIn;
+
+	// ステージの BGM と、洞窟の水のしたたる音
+	SoundManager* sound = SoundManager::GetInstance();
+	sound->PlayBgm(Bgm::kStage, kFadeDuration);
+	sound->StartLoop(Loop::kCave, kFadeDuration);
 }
 
 void GameScene::Update() {
@@ -120,6 +195,7 @@ void GameScene::Update() {
 	playerHpGauge_->Update(static_cast<float>(player_->GetHp()), static_cast<float>(player_->GetMaxHp()));
 	playerMpGauge_->Update(player_->GetMp(), player_->GetMaxMp());
 	skillHud_->Update(*player_);
+	levelHud_->Update(level_, static_cast<float>(experience_) / static_cast<float>(GetRequiredExperience()));
 	if (boss_) {
 		bossHpGauge_->Update(static_cast<float>(boss_->GetHp()), static_cast<float>(boss_->GetMaxHp()));
 		miniMap_->SetBoss(true, boss_->GetTranslation());
@@ -129,6 +205,7 @@ void GameScene::Update() {
 	miniMap_->Update(player_->GetTranslation());
 
 	ChangePhase();
+	UpdateCursorMode();
 
 	switch (phase_) {
 	case Phase::kFadeIn:
@@ -146,8 +223,52 @@ void GameScene::Update() {
 		break;
 
 	case Phase::kPlay:
-	case Phase::kClear:
+		// ポーズ中はゲームを止める
+		if (pauseMenu_->IsOpen()) {
+			if (pauseMenu_->Update() == PauseMenu::Result::kExit) {
+				// ゲーム終了：画面と音をフェードアウトさせてから終える
+				phase_ = Phase::kFadeOut;
+				exitAfterFade_ = true;
+				fade_->Start(Fade::Status::FadeOut, kFadeDuration);
+				SoundManager::GetInstance()->StopBgm(kFadeDuration);
+				SoundManager::GetInstance()->StopLoop(Loop::kCave, kFadeDuration);
+			}
+			break;
+		}
+		// ESC でポーズ（強化選択中は開かない）
+		if (!upgradeMenu_->IsOpen() && Input::GetInstance()->TriggerKey(DIK_ESCAPE)) {
+			pauseMenu_->Open();
+			// 止まっている間は火炎放射の炎と音を消しておく
+			player_->StopChanneling();
+			break;
+		}
+		// 強化選択画面を開いている間はゲームを止める
+		if (upgradeMenu_->IsOpen()) {
+			UpgradeId selected = upgradeMenu_->Update();
+			if (selected != kNumUpgrades) {
+				player_->ApplyUpgrade(selected);
+				SoundManager::GetInstance()->PlaySe(Se::kDecide);
+				--pendingLevelUps_;
+				// 続けてレベルアップしていれば、すぐ次の選択へ
+				TryOpenUpgradeMenu();
+			}
+			break;
+		}
 		UpdatePlayPhase();
+		++playTimeFrames_;
+		TryOpenUpgradeMenu();
+		break;
+
+	case Phase::kClear:
+		if (clearScreen_->IsOpen()) {
+			// クリア画面中は自キャラを止め、背景の演出だけ動かす
+			skydome_->Update();
+			UpdateEnemyDeathEffects();
+			clearScreen_->Update();
+		} else {
+			// クリア画面が出るまでは、敵が次々に倒れる様子を見せる
+			UpdatePlayPhase();
+		}
 		break;
 
 	case Phase::kDeath:
@@ -160,12 +281,26 @@ void GameScene::Update() {
 		for (Enemy* enemy : enemies_) {
 			enemy->Update();
 		}
-		if (deathParticles_) {
-			deathParticles_->Update();
+		if (playerDeath_) {
+			playerDeath_->Update();
 		}
 		UpdateEnemyDeathEffects();
 		UpdateEnemyBullets();
 		break;
+	}
+}
+
+void GameScene::UpdateCursorMode() {
+	MouseCursor* cursor = MouseCursor::GetInstance();
+	// 戦っている間（メニューを開いていない・やられていない）は照準
+	bool isFighting = (phase_ == Phase::kFadeIn || phase_ == Phase::kPlay) && !upgradeMenu_->IsOpen() && !pauseMenu_->IsOpen() && !player_->IsDead();
+	if (!isFighting) {
+		cursor->SetMode(MouseCursor::Mode::kPointer);
+	} else if (player_->GetHoveredEnemy() || player_->GetTargetEnemy()) {
+		// 敵の上・狙っている敵がいるときは赤い照準
+		cursor->SetMode(MouseCursor::Mode::kAimTarget);
+	} else {
+		cursor->SetMode(MouseCursor::Mode::kAim);
 	}
 }
 
@@ -183,17 +318,31 @@ void GameScene::ChangePhase() {
 		if (player_->IsDead()) {
 			// 死亡演出フェーズに切り替え
 			phase_ = Phase::kDeath;
+			// 火炎放射の音を止め、BGM を消して心臓の音だけにする
+			player_->StopChanneling();
+			SoundManager::GetInstance()->StopBgm(0.3f);
+			SoundManager::GetInstance()->PlaySe(Se::kHeartbeat);
 
-			// 自キャラの座標を取得
-			const Vector3& deathParticlesPosition = player_->GetWorldPosition();
-
-			// 自キャラの座標にデスパーティクルを発生、初期化
-			deathParticles_ = new DeathParticles();
-			deathParticles_->Initialize(modelDeathParticle_, &camera_, deathParticlesPosition);
+			// やられる演出：倒された瞬間の魔法使いの姿から始める
+			PlayerDeathEffect::Setup setup;
+			setup.bodyModel = player_->GetBodyModel();
+			setup.armModel = player_->GetArmModel();
+			setup.staffModel = player_->GetStaffModel();
+			setup.body = player_->GetWorldTransform().matWorld_;
+			setup.rightArm = player_->GetRightArmWorldTransform().matWorld_;
+			setup.leftArm = player_->GetLeftArmWorldTransform().matWorld_;
+			setup.staff = player_->GetStaffWorldTransform().matWorld_;
+			setup.position = player_->GetTranslation();
+			setup.rotationY = player_->GetWorldTransform().rotation_.y;
+			playerDeath_ = new PlayerDeathEffect();
+			playerDeath_->Initialize(setup, &camera_, modelFire_, mapChipField_, cameraController_);
 		} else if (isBossDefeated_) {
 			// ボスを倒したらクリア演出へ
 			phase_ = Phase::kClear;
 			clearTimer_ = kClearWaitTime;
+			// ボス戦の BGM を消し、ボスが崩れ落ちる音
+			SoundManager::GetInstance()->StopBgm(2.0f);
+			SoundManager::GetInstance()->PlaySe(Se::kBossCollapse);
 
 			// 残っている敵も全滅させる（撃破エフェクトが次々に出る）
 			for (Enemy* enemy : enemies_) {
@@ -208,8 +357,18 @@ void GameScene::ChangePhase() {
 		break;
 
 	case Phase::kClear:
-		// しばらく余韻を見せてからフェードアウト
-		if (--clearTimer_ <= 0) {
+		// ボスが倒れる演出を見せ、しばらく余韻を見せてからクリア画面を出す
+		if (!clearScreen_->IsOpen()) {
+			if (!bossCorpse_ && --clearTimer_ <= 0) {
+				clearScreen_->Open(playTimeFrames_, level_, defeatCount_);
+				// クリア画面の間は自キャラが止まるので、火炎放射の炎を消しておく
+				player_->StopChanneling();
+				SoundManager::GetInstance()->PlaySe(Se::kLevelUp);
+			}
+		} else if (clearScreen_->IsConfirmed()) {
+			// クリックか SPACE でタイトルへ
+			SoundManager::GetInstance()->PlaySe(Se::kDecide);
+			SoundManager::GetInstance()->StopLoop(Loop::kCave, kFadeDuration);
 			phase_ = Phase::kFadeOut;
 			fade_->Start(Fade::Status::FadeOut, kFadeDuration);
 		}
@@ -217,16 +376,21 @@ void GameScene::ChangePhase() {
 
 	case Phase::kDeath:
 		// デスパーティクルが有効で演出が終了したらフェードアウト開始
-		if (deathParticles_ && deathParticles_->IsFinished()) {
+		if (playerDeath_ && playerDeath_->IsFinished()) {
+			SoundManager::GetInstance()->StopLoop(Loop::kCave, kFadeDuration);
 			phase_ = Phase::kFadeOut;
 			fade_->Start(Fade::Status::FadeOut, kFadeDuration);
 		}
 		break;
 
 	case Phase::kFadeOut:
-		// フェードアウトが完了したらシーン終了
+		// フェードアウトが完了したらシーン終了（ポーズ画面の「ゲーム終了」なら、ゲーム自体を終える）
 		if (fade_->IsFinished()) {
-			finished_ = true;
+			if (exitAfterFade_) {
+				exitRequested_ = true;
+			} else {
+				finished_ = true;
+			}
 		}
 		break;
 	}
@@ -296,14 +460,22 @@ void GameScene::UpdateDeathPhase() {
 	// 天球の更新
 	skydome_->Update();
 
+	// ヒットストップ中は、やられる演出とカメラ以外の時間を止める
+	if (playerDeath_ && playerDeath_->IsHitStop()) {
+		playerDeath_->Update();
+		cameraController_->Update();
+		UpdateStage();
+		return;
+	}
+
 	// 敵の更新 (複数)
 	for (Enemy* enemy : enemies_) {
 		enemy->Update();
 	}
 
-	// デスパーティクルの更新
-	if (deathParticles_) {
-		deathParticles_->Update();
+	// やられる演出の更新
+	if (playerDeath_) {
+		playerDeath_->Update();
 	}
 
 	// 撃破エフェクトの更新
@@ -312,7 +484,8 @@ void GameScene::UpdateDeathPhase() {
 	// 敵の弾の更新
 	UpdateEnemyBullets();
 
-	// カメラの更新
+	// カメラの更新（やられた自キャラに寄っていく）
+	cameraController_->Update();
 	debugCamera_->Update();
 
 #ifdef _DEBUG
@@ -349,8 +522,8 @@ void GameScene::Draw() {
 		}
 	}
 
-	if (deathParticles_) {
-		deathParticles_->Draw();
+	if (playerDeath_) {
+		playerDeath_->Draw();
 	}
 
 	// 敵の弾の描画
@@ -359,18 +532,26 @@ void GameScene::Draw() {
 	}
 
 	// 撃破エフェクトの描画
-	for (EnemyDeathEffect* effect : enemyDeathEffects_) {
-		effect->Draw();
+	for (EnemyCorpse* corpse : enemyCorpses_) {
+		corpse->Draw();
+	}
+	// 敵の攻撃演出の火の粉
+	if (enemyFx_) {
+		enemyFx_->Draw();
+	}
+	// 攻撃の演出（衝撃波・閃光）
+	if (attackEffects_) {
+		attackEffects_->Draw();
 	}
 
 	// ステージ（画面に映る範囲の壁・床）の描画
 	for (uint32_t i = 0; i < tileCount_; ++i) {
-		tileModels_[i]->Draw(*tilePool_[i], camera_);
+		tileModels_[i]->Draw(*tilePool_[i], camera_, tileColors_[i]);
 	}
 
 	// 閉じた扉の描画
 	for (WorldTransform* doorBlock : doorBlocks_) {
-		modelBlock_->Draw(*doorBlock, camera_);
+		caveTiles_->GetDoorModel()->Draw(*doorBlock, camera_, &doorColor_);
 	}
 	Model::PostDraw();
 
@@ -384,6 +565,18 @@ void GameScene::Draw() {
 	}
 	// ミニマップ・全体マップ
 	miniMap_->Draw();
+	// レベル・経験値バー
+	levelHud_->Draw();
+	// 強化選択画面（開いているときだけ）
+	upgradeMenu_->Draw();
+	// ポーズ画面（開いているときだけ）
+	pauseMenu_->Draw();
+	// クリア画面（ボス撃破後。フェードアウト中も表示したまま）
+	clearScreen_->Draw();
+	// やられたときの画面の暗さと文字（フェードアウト中も表示したまま）
+	if (playerDeath_) {
+		playerDeath_->DrawSprite();
+	}
 
 	if (fade_) {
 		fade_->Draw();
@@ -397,10 +590,18 @@ void GameScene::UpdateStage() {
 	UpdateVisibleTiles();
 }
 
+Vector3 GameScene::GetViewCenter() const {
+	// カメラから見下ろす角度の先にある、床の高さ（y = -0.4）の点
+	const float kGroundY = -0.4f;
+	float depth = (camera_.translation_.y - kGroundY) / std::tan(camera_.rotation_.x);
+	return {camera_.translation_.x, kGroundY, camera_.translation_.z + depth};
+}
+
 bool GameScene::IsInView(float x, float z, float margin) const {
 	// 画面の中心（カメラが見ている地面の点）
-	float centerX = camera_.translation_.x;
-	float centerZ = camera_.translation_.z + 15.0f;
+	Vector3 center = GetViewCenter();
+	float centerX = center.x;
+	float centerZ = center.z;
 	float dz = z - centerZ;
 	if (dz < -kViewNear - margin || dz > kViewFar + margin) {
 		return false;
@@ -417,8 +618,11 @@ void GameScene::UpdateVisibleTiles() {
 	int32_t numRows = static_cast<int32_t>(mapChipField_->GetNumBlockVirtical());
 
 	// 画面の中心のマス
-	float centerX = camera_.translation_.x;
-	float centerZ = camera_.translation_.z + 15.0f;
+	Vector3 center = GetViewCenter();
+	float centerX = center.x;
+	float centerZ = center.z;
+	// 明かり（自キャラ）の位置
+	const Vector3& light = player_->GetTranslation();
 	int32_t minCol = std::max(0, static_cast<int32_t>(centerX - kViewHalfWidthFar) - 1);
 	int32_t maxCol = std::min(numCols - 1, static_cast<int32_t>(centerX + kViewHalfWidthFar) + 1);
 	// Z が大きい（奥）ほど行番号は小さい
@@ -436,25 +640,27 @@ void GameScene::UpdateVisibleTiles() {
 				return;
 			}
 
-			// 壁なら壁ブロック、それ以外（床・扉）なら床タイル
+			// 壁なら岩、それ以外（床・扉）なら地面
 			// 閉じた扉は壁になっているが、せり上がる壁を別に描くので床を敷く
 			bool isDoor = isDoorCell_[y * numCols + x];
 			bool isWall = !isDoor && mapChipField_->GetMapChipTypeByIndex(static_cast<uint32_t>(x), static_cast<uint32_t>(y)) == MapChipType::kBlock;
-
-			WorldTransform* tile = tilePool_[tileCount_];
-			if (isWall) {
-				tile->scale_ = {1.0f, 1.0f, 1.0f};
-				position.y = kBlockY;
-				tileModels_[tileCount_] = modelBlock_;
-			} else {
-				// cubeモデルは一辺2なので、0.5倍で1マス分のサイズにする
-				tile->scale_ = {0.5f, 0.5f, 0.5f};
-				position.y = kFloorY;
-				tileModels_[tileCount_] = modelFloor_;
+			// 床から離れた奥の壁は描かない（真っ暗で先が見えない）
+			if (isWall && caveTiles_->IsHiddenWall(x, y)) {
+				continue;
 			}
+
+			// マスごとに種類と向きを変えて、同じ形がくり返して見えないようにする
+			WorldTransform* tile = tilePool_[tileCount_];
+			tileModels_[tileCount_] = isWall ? caveTiles_->GetWallModel(x, y) : caveTiles_->GetFloorModel(x, y);
+			tile->scale_ = {1.0f, 1.0f, 1.0f};
+			tile->rotation_ = {0.0f, caveTiles_->GetRotationY(x, y), 0.0f};
+			position.y = CaveTiles::kTileY;
 			tile->translation_ = position;
 			tile->matWorld_ = calc::MakeAffineMatrix(tile->scale_, tile->rotation_, tile->translation_);
 			tile->TransferMatrix();
+			// 明るさ：自キャラから離れるほど暗く、奥の壁はさらに暗く
+			float distance = std::hypot(position.x - light.x, position.z - light.z);
+			tileColors_[tileCount_]->SetColor(CaveTiles::CalcTileColor(distance, isWall ? caveTiles_->GetWallDepth(x, y) : 0));
 			++tileCount_;
 		}
 	}
@@ -498,10 +704,34 @@ Enemy* GameScene::SpawnEnemy(Enemy::Type type, uint32_t xIndex, uint32_t yIndex,
 
 Enemy* GameScene::SpawnEnemyAt(Enemy::Type type, const Vector3& position, int32_t groupId) {
 	Enemy* newEnemy = new Enemy();
-	newEnemy->Initialize(modelEnemy_, &camera_, mapChipField_, position, type);
+	// 種類に合ったモデルを使う
+	Model* model = modelEnemyChaser_;
+	switch (type) {
+	case Enemy::Type::kShooter:
+		model = modelEnemyShooter_;
+		break;
+	case Enemy::Type::kSwarm:
+		model = modelEnemySwarm_;
+		break;
+	case Enemy::Type::kBoss:
+		model = modelEnemyBoss_;
+		break;
+	default:
+		break;
+	}
+	newEnemy->Initialize(model, &camera_, mapChipField_, position, type);
+	// 二足歩行の敵には手足のモデルを渡す
+	if (type == Enemy::Type::kChaser) {
+		newEnemy->SetLimbModels(skeletonLimbs_);
+	} else if (type == Enemy::Type::kBoss) {
+		newEnemy->SetLimbModels(bossLimbs_);
+		newEnemy->SetBossFx(bossFx_);
+	} else if (type == Enemy::Type::kShooter) {
+		newEnemy->SetMageModels(mageParts_);
+	}
 	newEnemy->SetPlayer(player_);
 	newEnemy->SetEnemies(&enemies_);
-	newEnemy->SetBulletList(&enemyBullets_, modelBullet_);
+	newEnemy->SetBulletList(&enemyBullets_, modelEnemyBullet_);
 	newEnemy->SetGroupId(groupId);
 	enemies_.push_back(newEnemy);
 	return newEnemy;
@@ -527,19 +757,33 @@ void GameScene::RemoveDeadEnemies() {
 			return false;
 		}
 
-		Vector3 position = enemy->GetWorldPosition();
-		EnemyDeathEffect* effect = new EnemyDeathEffect();
-		effect->Initialize(modelDeathParticle_, &camera_, position);
-		enemyDeathEffects_.push_back(effect);
+		// 経験値と倒した数（ボス撃破後の全滅では数えない）
+		if (!isBossDefeated_) {
+			AddExperience(enemy->GetExperience());
+			++defeatCount_;
+		}
 
-		// ボスを倒した：周りにも撃破エフェクトを出して派手にする
+		// 倒れる演出：自キャラから離れる向きに吹き飛ぶ
+		Vector3 knockDirection = calc::Subtract(enemy->GetTranslation(), player_->GetTranslation());
+		knockDirection.y = 0.0f;
+		if (calc::Length(knockDirection) > 0.001f) {
+			knockDirection = calc::Normalize(knockDirection);
+		}
+		// 倒れる音（骨が砕ける・スライムがつぶれる）。ボスは別の音を鳴らす
+		if (enemy->GetType() == Enemy::Type::kSwarm) {
+			SoundManager::GetInstance()->PlaySe(Se::kSlime, enemy->GetSoundVolume());
+		} else if (enemy->GetType() != Enemy::Type::kBoss) {
+			SoundManager::GetInstance()->PlaySe(Se::kBoneBreak, enemy->GetSoundVolume());
+		}
+
+		EnemyCorpse* corpse = new EnemyCorpse();
+		corpse->Initialize(enemy->MakeCorpseSetup(knockDirection), &camera_, {modelDust_, modelBoneShard_, modelDeathParticle_},
+		    [this](float power, int32_t frames) { cameraController_->Shake(power, frames); });
+		enemyCorpses_.push_back(corpse);
+
+		// ボスを倒した
 		if (enemy == boss_) {
-			const Vector3 offsets[] = {{1.5f, 0.0f, 0.0f}, {-1.5f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.5f}, {0.0f, 0.0f, -1.5f}, {0.0f, 1.5f, 0.0f}};
-			for (const Vector3& offset : offsets) {
-				EnemyDeathEffect* bigEffect = new EnemyDeathEffect();
-				bigEffect->Initialize(modelDeathParticle_, &camera_, calc::Add(position, offset));
-				enemyDeathEffects_.push_back(bigEffect);
-			}
+			bossCorpse_ = corpse;
 			boss_ = nullptr;
 			isBossDefeated_ = true;
 		}
@@ -570,10 +814,15 @@ void GameScene::StartBossBattle() {
 		WorldTransform* doorBlock = new WorldTransform();
 		doorBlock->Initialize();
 		doorBlock->translation_ = mapChipField_->GetMapChipPositionByIndex(cell.x, cell.y);
-		doorBlock->translation_.y = kBlockY + kDoorStartOffsetY;
+		doorBlock->translation_.y = CaveTiles::kTileY + kDoorStartOffsetY;
+		doorBlock->rotation_.y = caveTiles_->GetRotationY(static_cast<int32_t>(cell.x), static_cast<int32_t>(cell.y));
 		doorBlocks_.push_back(doorBlock);
 	}
 	doorRiseTimer_ = kDoorRiseTime;
+
+	// 扉の岩がせり上がる音と、ボス戦の BGM
+	SoundManager::GetInstance()->PlaySe(Se::kDoor);
+	SoundManager::GetInstance()->PlayBgm(Bgm::kBoss, 0.5f);
 
 	// ボスを起こす
 	boss_->StartBossBattle();
@@ -588,9 +837,15 @@ void GameScene::UpdateDoors() {
 	float easeOut = 1.0f - (1.0f - t) * (1.0f - t);
 
 	for (WorldTransform* doorBlock : doorBlocks_) {
-		doorBlock->translation_.y = kBlockY + kDoorStartOffsetY * (1.0f - easeOut);
+		doorBlock->translation_.y = CaveTiles::kTileY + kDoorStartOffsetY * (1.0f - easeOut);
 		doorBlock->matWorld_ = calc::MakeAffineMatrix(doorBlock->scale_, doorBlock->rotation_, doorBlock->translation_);
 		doorBlock->TransferMatrix();
+	}
+	// 扉の明るさ：まわりの床と同じく、自キャラからの距離で決める（扉は横に並んでいるので1つ目の位置で代表する）
+	if (!doorBlocks_.empty()) {
+		const Vector3& door = doorBlocks_.front()->translation_;
+		const Vector3& light = player_->GetTranslation();
+		doorColor_.SetColor(CaveTiles::CalcTileColor(std::hypot(door.x - light.x, door.z - light.z), 1));
 	}
 }
 
@@ -641,14 +896,76 @@ void GameScene::UpdateEnemyBullets() {
 	});
 }
 
-void GameScene::UpdateEnemyDeathEffects() {
-	for (EnemyDeathEffect* effect : enemyDeathEffects_) {
-		effect->Update();
+void GameScene::AddExperience(int32_t amount) {
+	experience_ += amount;
+	// 一度に複数レベル上がることもある
+	while (experience_ >= GetRequiredExperience()) {
+		experience_ -= GetRequiredExperience();
+		++level_;
+		++pendingLevelUps_;
+		SoundManager::GetInstance()->PlaySe(Se::kLevelUp);
+		// レベルアップでHPを少し回復
+		player_->Heal(kLevelUpHeal);
 	}
-	// 演出が終わったエフェクトを削除
-	enemyDeathEffects_.remove_if([](EnemyDeathEffect* effect) {
-		if (effect->IsFinished()) {
-			delete effect;
+}
+
+int32_t GameScene::GetRequiredExperience() const {
+	// Lv1→2: 10, Lv2→3: 15, Lv3→4: 20 ...
+	return kBaseRequiredExperience + kRequiredExperienceStep * (level_ - 1);
+}
+
+void GameScene::TryOpenUpgradeMenu() {
+	if (pendingLevelUps_ <= 0 || upgradeMenu_->IsOpen()) {
+		return;
+	}
+	// ボスを倒した後や、やられた後は選ばない
+	if (isBossDefeated_ || player_->IsDead()) {
+		pendingLevelUps_ = 0;
+		return;
+	}
+
+	// まだ強化できるものの中から、ランダムに最大3つ選ぶ
+	std::vector<UpgradeId> candidates;
+	for (uint32_t i = 0; i < kNumUpgrades; ++i) {
+		UpgradeId id = static_cast<UpgradeId>(i);
+		if (player_->CanUpgrade(id)) {
+			candidates.push_back(id);
+		}
+	}
+	// すべて最大まで強化済みなら、選択はなし（HP回復だけ）
+	if (candidates.empty()) {
+		pendingLevelUps_ = 0;
+		return;
+	}
+	static std::mt19937 engine{std::random_device{}()};
+	std::shuffle(candidates.begin(), candidates.end(), engine);
+	if (candidates.size() > 3) {
+		candidates.resize(3);
+	}
+	upgradeMenu_->Open(candidates, *player_);
+	// 選んでいる間はゲームが止まるので、火炎放射の炎を消しておく
+	player_->StopChanneling();
+}
+
+void GameScene::UpdateEnemyDeathEffects() {
+	// 敵の攻撃演出の火の粉（敵が動いている場面ではいつも更新する）
+	if (enemyFx_) {
+		enemyFx_->Update();
+	}
+	// 攻撃の演出
+	if (attackEffects_) {
+		attackEffects_->Update();
+	}
+	for (EnemyCorpse* corpse : enemyCorpses_) {
+		corpse->Update();
+	}
+	// 演出が終わったものを削除
+	enemyCorpses_.remove_if([this](EnemyCorpse* corpse) {
+		if (corpse->IsFinished()) {
+			if (corpse == bossCorpse_) {
+				bossCorpse_ = nullptr;
+			}
+			delete corpse;
 			return true;
 		}
 		return false;
@@ -724,23 +1041,42 @@ void GameScene::CheckAllCollisions() {
 }
 
 GameScene::~GameScene() {
-	delete model_;
+	// ゲーム中のループ音を止める（BGM は次のシーンが切り替える）
+	SoundManager::GetInstance()->StopLoop(Loop::kFlame);
+	SoundManager::GetInstance()->StopLoop(Loop::kCave);
 	delete player_;
+	delete model_;
+	delete modelWizardStaff_;
+	delete modelWizardArm_;
+	delete modelEnemyChaser_;
+	delete modelEnemyShooter_;
+	delete modelEnemySwarm_;
+	delete modelEnemyBoss_;
+	for (Enemy::LimbModels* limbs : {&skeletonLimbs_, &bossLimbs_}) {
+		delete limbs->thigh;
+		delete limbs->shin;
+		delete limbs->arm;
+	}
+	delete enemyFx_;
+	delete attackEffects_;
+	delete mageParts_.hem;
+	delete mageParts_.arms;
+	delete mageParts_.orb;
+	delete modelEnemyBullet_;
 	for (Enemy* enemy : enemies_) {
 		delete enemy;
 	}
-	delete modelBlock_;
+	delete caveTiles_;
 	delete skydome_;
 	delete modelSkydome_;
 	delete mapChipField_;
 	delete cameraController_;
-	if (deathParticles_) {
-		delete deathParticles_;
+	delete playerDeath_;
+	for (EnemyCorpse* corpse : enemyCorpses_) {
+		delete corpse;
 	}
-	for (EnemyDeathEffect* effect : enemyDeathEffects_) {
-		delete effect;
-	}
-	enemyDeathEffects_.clear();
+	enemyCorpses_.clear();
+	bossCorpse_ = nullptr;
 	for (EnemyBullet* bullet : enemyBullets_) {
 		delete bullet;
 	}
@@ -749,8 +1085,11 @@ GameScene::~GameScene() {
 		delete tile;
 	}
 	tilePool_.clear();
+	for (ObjectColor* color : tileColors_) {
+		delete color;
+	}
+	tileColors_.clear();
 	delete miniMap_;
-	delete modelFloor_;
 	delete modelBullet_;
 	delete debugCamera_;
 
@@ -766,4 +1105,14 @@ GameScene::~GameScene() {
 	delete playerMpGauge_;
 	delete skillHud_;
 	delete modelFire_;
+	delete skillModels_.flame;
+	delete skillModels_.fireball;
+	delete skillModels_.flameJet;
+	delete levelHud_;
+	delete upgradeMenu_;
+	delete pauseMenu_;
+	delete modelDeathParticle_;
+	delete modelDust_;
+	delete modelBoneShard_;
+	delete clearScreen_;
 }
