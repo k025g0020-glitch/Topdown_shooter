@@ -226,9 +226,10 @@ private:
 	// 旋回の補間率（1フレームあたり）
 	static inline const float kTurnRate = 0.3f;
 
-	static inline const float kAcceleration = 0.05f;
+	static inline const float kAcceleration = 0.035f; // 加速（4フレームほどで最高速度になる）
 	static inline const float kAttenuation = 0.2f;
-	static inline const float kLimitRunSpeed = 0.2f;
+	// 移動の最高速度<マス/フレーム>（一番速い群れ型のスライム 0.11 より速く、走れば逃げられる）
+	static inline const float kLimitRunSpeed = 0.14f;
 
 	// キャラクターの当たり判定サイズ（X幅・Z奥行き・Y高さ）
 	static inline const float kWidth = 0.8f;

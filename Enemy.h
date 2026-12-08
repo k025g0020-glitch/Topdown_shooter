@@ -274,7 +274,7 @@ private:
 	static inline const int32_t kBossFanVolleys = 3;         // 扇状弾を撃つ回数
 	static inline const int32_t kBossFanInterval = 15;       // 扇状弾の間隔<フレーム>
 	static inline const float kBossBulletSpeed = 0.14f;
-	static inline const float kBossDashSpeed = 0.45f;        // 突進の速さ
+	static inline const float kBossDashSpeed = 0.35f;        // 突進の速さ
 	static inline const int32_t kBossDashTime = 30;          // 突進の最大時間<フレーム>
 	static inline const int32_t kBossStunTime = 45;          // 突進後のすき<フレーム>
 	static inline const int32_t kBossSummonCount = 6;        // 呼び出す手下の数
